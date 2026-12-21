@@ -196,7 +196,6 @@ library monk-compiler
                      , Language.Bash.Plan.Normalize.Commands
                      , Language.Bash.Plan.Normalize.Context
                      , Language.Bash.Plan.Normalize.Control
-                     , Language.Bash.Plan.Normalize.Flow
                      , Language.Bash.Plan.Normalize.Literal
                      , Language.Bash.Plan.Normalize.Sources
                      , Language.Bash.Plan.Normalize.State

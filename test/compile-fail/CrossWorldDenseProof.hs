@@ -2,14 +2,11 @@
 
 module CrossWorldDenseProof where
 
-import qualified Data.Map.Strict as M
-import Language.Bash.Plan.Facts (ArrayShape (UnknownArray))
 import Language.Bash.Plan.Normalize.State
-  ( FactData (factArrays),
-    Normalization,
+  ( Normalization,
     lookupDense,
     transitionDense,
-    updateNormalization,
+    unsetBindings,
     withNormalizationFacts,
     writeDenseAt,
   )
@@ -19,5 +16,5 @@ import Language.Bash.Plan.Normalize.State
 invalid :: Normalization scope -> Either () (Normalization scope)
 invalid before = withNormalizationFacts before $ \oldFacts -> do
   proof <- maybe (Left ()) Right (lookupDense oldFacts "values")
-  let after = updateNormalization id (\facts -> facts {factArrays = M.singleton "values" UnknownArray}) id before
+  let after = unsetBindings ["values"] before
   transitionDense (\currentFacts -> maybe (Left ()) Right (writeDenseAt currentFacts proof 0)) after

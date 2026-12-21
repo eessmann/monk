@@ -15,13 +15,11 @@ where
 import Control.Monad.State.Strict (get, gets, put)
 import Data.Char (isAlphaNum, isDigit)
 import Data.Map.Strict qualified as M
-import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Bash.Arithmetic.Plan qualified as A
 import Language.Bash.Arithmetic.Source qualified as ArithmeticSource
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Normalize.Context
-import Language.Bash.Plan.Normalize.Flow
 import Language.Bash.Plan.Normalize.Literal
 import Language.Bash.Plan.Normalize.State
 import Language.Bash.Plan.Normalize.Syntax
@@ -114,15 +112,15 @@ wordNormalizer callbacks = WordNormalizer normalizeProcess normalizeWords normal
       pieces <- concat <$> traverse wordPieces parts
       case [piece | piece <- pieces, isArgv piece] of
         [] -> do
-          constants <- gets nConstants
-          let knownIfs = M.lookup "IFS" constants
-              inert (ScalarPiece True (P.Variable name)) = maybe False (\ifs -> maybe False (\value -> not (T.null value) && not (T.any (`T.elem` (ifs <> "*?[")) value)) (M.lookup name constants)) knownIfs
+          constant <- gets knownConstant
+          let knownIfs = constant "IFS"
+              inert (ScalarPiece True (P.Variable name)) = maybe False (\ifs -> maybe False (\value -> not (T.null value) && not (T.any (`T.elem` (ifs <> "*?[")) value)) (constant name)) knownIfs
               inert (ScalarPiece True (P.ArithmeticValue {})) = maybe False (\ifs -> not (T.any (`T.elem` ifs) "0123456789-")) knownIfs
               inert (ScalarPiece False _) = True
               inert _ = False
               split = any isSplit pieces && not (all inert pieces)
           let value = compact [scalar | ScalarPiece _ scalar <- pieces]
-              composed = any isGlob pieces || (split && (length pieces /= 1 || not (noPathnameExpansion constants value)))
+              composed = any isGlob pieces || (split && (length pieces /= 1 || not (noPathnameExpansion constant value)))
               expansion = \case
                 ScalarPiece True scalar -> P.SplitExpansion scalar
                 ScalarPiece False scalar -> P.QuotedExpansion scalar
@@ -202,8 +200,8 @@ wordNormalizer callbacks = WordNormalizer normalizeProcess normalizeWords normal
       Just name | validName name -> do
         checkedName token name
         readBinding token name
-        arrays <- gets nArrays
-        if M.member name arrays then arrayReadable token name >> pure (P.ArrayElement name 0) else pure (P.Variable name)
+        array <- gets (`isArray` name)
+        if array then arrayReadable token name >> pure (P.ArrayElement name 0) else pure (P.Variable name)
       Just spelling | Just name <- T.stripPrefix "#" spelling >>= T.stripSuffix "[@]", validName name -> arrayReadable token name >> pure (P.ArrayLength name)
       Just spelling | Just (name, index) <- indexedParameter spelling -> do
         arrayReadable token name
@@ -221,7 +219,7 @@ wordNormalizer callbacks = WordNormalizer normalizeProcess normalizeWords normal
             before <- get
             alternative <- compact . (P.Literal literalPrefix :) <$> traverse (normalizeScalarIn quoted) remaining
             after <- get
-            put (joinStates before after)
+            put (joinFlow before after)
             let nullSensitive = T.isPrefixOf ":" operator
                 assigning = T.isSuffixOf "=" operator
                 alternate = T.isSuffixOf "+" operator
@@ -230,7 +228,7 @@ wordNormalizer callbacks = WordNormalizer normalizeProcess normalizeWords normal
                 when assigning (reject token "positional-modifier" "Positional assignment cannot modify an ordinary scalar binding")
                 pure ((if alternate then P.PositionalAlternate else P.PositionalDefault) index nullSensitive alternative)
               Nothing -> do
-                when assigning (modify' (\s -> updateNormalization id (\currentFacts -> currentFacts {factConstants = M.delete name (nConstants s), factNumeric = S.delete name (nNumeric s), factVariables = S.insert name (nVariables s), factResolutionStable = nResolutionStable s && name `notElem` resolutionVariables}) id s))
+                when assigning (modify' (assign (AssignScalar OrdinaryBinding name (ScalarFact Nothing False))))
                 storage <- if assigning then storageFor token False name else pure P.Visible
                 pure (if alternate then P.AlternateValue name nullSensitive alternative else P.DefaultValue storage name nullSensitive assigning alternative)
           Nothing ->
@@ -269,11 +267,10 @@ wordNormalizer callbacks = WordNormalizer normalizeProcess normalizeWords normal
           T_DollarSingleQuoted {} -> (: []) . P.LiteralPattern <$> normalizeScalar node
           _ -> normalizeScalar node >>= active node
         active node value = do
-          constants <- gets nConstants
-          numeric <- gets nNumeric
+          flow <- get
           let safe = \case
                 P.Literal literal -> not (T.any (`elem` ("()" :: String)) literal)
-                P.Variable name -> maybe False (not . T.any (`elem` ("()" :: String))) (M.lookup name constants) || S.member name numeric
+                P.Variable name -> maybe False (not . T.any (`elem` ("()" :: String))) (knownConstant flow name) || isNumeric flow name
                 P.ArithmeticValue {} -> True
                 P.ArgumentCount -> True
                 P.LastStatus -> True
@@ -311,7 +308,7 @@ wordNormalizer callbacks = WordNormalizer normalizeProcess normalizeWords normal
           P.LastStatus -> True
           P.Concat parts -> all (simpleValue before) parts
           _ -> False
-        simpleBinding before name = maybe False simplePattern (M.lookup name (nConstants before)) || S.member name (nNumeric before)
+        simpleBinding before name = maybe False simplePattern (knownConstant before name) || isNumeric before name
         simplePattern = not . T.any (`elem` ("[\\" :: String))
 
 data Piece = ScalarPiece Bool P.Scalar | ArgvPiece | ArrayPiece Text | GlobPiece Text

@@ -23,7 +23,6 @@ where
 import Data.ByteString qualified as BS
 import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit, toUpper)
 import Data.List (lookup)
-import Data.Map.Strict qualified as M
 import Data.Text qualified as T
 import Language.Bash.Arithmetic.Plan qualified as A
 import Language.Bash.Plan qualified as P
@@ -48,15 +47,15 @@ validName name = case T.uncons name of
   Just (leading, rest) -> (asciiLetter leading || leading == '_') && T.all (\c -> asciiLetter c || isDigit c || c == '_') rest
   Nothing -> False
 
-noPathnameExpansion :: M.Map Text Text -> P.Scalar -> Bool
-noPathnameExpansion constants = \case
+noPathnameExpansion :: (Text -> Maybe Text) -> P.Scalar -> Bool
+noPathnameExpansion constant = \case
   P.Literal value -> safe value
-  P.Variable name -> maybe False safe (M.lookup name constants)
+  P.Variable name -> maybe False safe (constant name)
   P.LastStatus -> True
   P.LastBackgroundPid -> True
   P.ArgumentCount -> True
   P.ArithmeticValue {} -> True
-  P.Concat values -> all (noPathnameExpansion constants) values
+  P.Concat values -> all (noPathnameExpansion constant) values
   _ -> False
   where
     safe = not . T.any (`elem` ("*?[" :: String))

@@ -18,7 +18,6 @@ where
 
 import Control.Monad.State.Strict (gets)
 import Data.Char (isHexDigit, isOctDigit)
-import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
@@ -48,7 +47,7 @@ normalizeRead wordOperations token arguments = do
     Just name -> do
       unless (null names) (reject token "read-array-operands" "Array reads currently require no additional scalar destinations")
       storage <- arrayStorage token False name
-      rememberArray name DynamicLength
+      modify' (assign (AssignDenseArray name DynamicLength))
       pure (P.ReadArray storage name)
     Nothing -> case names of
       [] -> P.ReadReply <$> destination "REPLY"
@@ -59,7 +58,7 @@ normalizeRead wordOperations token arguments = do
       checkedName token name
       rejectArrayScalar token name
       storage <- storageFor token False name
-      modify' (\flow -> updateNormalization id (\currentFacts -> currentFacts {factVariables = S.insert name (nVariables flow), factConstants = M.delete name (nConstants flow), factNumeric = S.delete name (nNumeric flow), factResolutionStable = nResolutionStable flow && name `notElem` resolutionVariables}) id flow)
+      modify' (assign (AssignScalar OrdinaryBinding name (ScalarFact Nothing False)))
       pure storage
     literal operand = do
       scalar <- Words.normalizedScalar wordOperations operand
@@ -98,11 +97,11 @@ normalizeDirectory wordOperations token command operands = do
   cfg <- gets nConfig
   unless (stableDirectoryEnabled cfg) (reject token "directory-contract" "Directory operations require the stable directory contract")
   arguments <- Words.normalizedWords wordOperations operands
-  constants <- gets nConstants
+  constant <- gets knownConstant
   directoryFacts <- gets nDirectoryFacts
   let known = \case
         P.Literal text -> Just text
-        P.Variable name -> M.lookup name constants
+        P.Variable name -> constant name
         P.Concat parts -> T.concat <$> traverse known parts
         _ -> Nothing
       literalWord = \case P.OneField value -> known value; _ -> Nothing
@@ -114,7 +113,7 @@ normalizeDirectory wordOperations token command operands = do
     ("popd", []) -> pure Directory.PopDirectory
     ("pushd", [path]) -> Directory.PushDirectory <$> proved path
     ("cd", ["-"]) | Directory.directoryPreviousProved directoryFacts -> pure Directory.ChangePreviousDirectory
-    ("cd", ["-"]) -> case M.lookup "OLDPWD" constants of
+    ("cd", ["-"]) -> case constant "OLDPWD" of
       Just path | Directory.proveDirectoryPath path -> pure Directory.ChangePreviousDirectory
       _ -> reject token "directory-oldpwd" "cd - requires a proved ordinary OLDPWD path"
     ("cd", [path]) | not (T.isPrefixOf "-" path) -> Directory.ChangeDirectory <$> proved path
@@ -128,7 +127,7 @@ normalizeDirectory wordOperations token command operands = do
       (reject token "directory-permission" "The caller contract does not grant this operation's cwd/PWD/OLDPWD/stack access")
   case operation of
     Directory.PrintDirectory _ -> pure ()
-    _ -> modify' (\flow -> let before = nDirectoryFacts flow; success = Directory.successfulDirectory operation before in updateNormalization id (\currentFacts -> currentFacts {factDirectoryFacts = Directory.joinDirectoryFacts success before, factDirectoryOutcomes = Just (success, before), factConstants = M.delete "OLDPWD" (M.delete "PWD" (nConstants flow))}) id flow)
+    _ -> modify' (recordDirectory (DirectoryChanged operation))
   pure (P.DirectoryOperation operation)
   where
     proved path = if Directory.proveDirectoryPath path then pure path else reject token "directory-path" "Directory path has interior parent cancellation or an unsupported shape"
@@ -161,19 +160,19 @@ normalizeFixedTest wordOperations token name arguments = do
     fixed [left, P.Literal operator, right]
       | operator `elem` ["=", "!="] = pure (invoke [left, P.Literal operator, right])
       | Just comparison <- Operator.parseNumericComparison operator = do
-          constants <- gets nConstants
+          constant <- gets knownConstant
           let canonical text = case readMaybe (toString text) :: Maybe Integer of
                 Just value -> show value == text && value >= negate (2 ^ (63 :: Int)) && value < 2 ^ (63 :: Int)
                 Nothing -> False
               admitted = \case
                 P.Literal value -> canonical value
-                P.Variable variable -> maybe False canonical (M.lookup variable constants)
+                P.Variable variable -> maybe False canonical (constant variable)
                 P.ArithmeticValue {} -> True
                 P.ArgumentCount -> True
                 P.LastStatus -> True
                 _ -> False
           unless (admitted left && admitted right) (reject token "test-number" "Numeric test requires proven canonical signed decimal data")
-          pure (freezeComparison constants comparison left right)
+          pure (freezeComparison constant comparison left right)
     fixed (P.Literal "!" : values) | length values `elem` [2, 3] = P.Negate . P.Statement Nothing <$> fixed values
     fixed _ = reject token "test-operands" "Test requires an admitted fixed-arity operation"
 
@@ -235,9 +234,9 @@ normalizeSet wordOperations token arguments = case traverse getLiteralString arg
       when sourceable (reject token "sourceable-option-effect" "Persistent caller option effects are not yet represented by the sourceable contract")
       pure (P.SetOption option enabled)
 
-freezeComparison :: M.Map Text Text -> Operator.NumericComparison -> P.Scalar -> P.Scalar -> P.StatementNode scope
-freezeComparison constants comparison left right =
+freezeComparison :: (Text -> Maybe Text) -> Operator.NumericComparison -> P.Scalar -> P.Scalar -> P.StatementNode scope
+freezeComparison constant comparison left right =
   let writes = Effects.effectWrites (Effects.scalarEffects left <> Effects.scalarEffects right)
-      freeze original@(P.Variable name) | S.notMember name writes = maybe original P.Literal (M.lookup name constants)
+      freeze original@(P.Variable name) | S.notMember name writes = maybe original P.Literal (constant name)
       freeze value = value
    in P.NumericCondition comparison (freeze left) (freeze right)

@@ -15,7 +15,6 @@ import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Directory qualified as Directory
 import Language.Bash.Plan.Normalize.Context
 import Language.Bash.Plan.Normalize.Control qualified as Control
-import Language.Bash.Plan.Normalize.Flow
 import Language.Bash.Plan.Normalize.State
 import Language.Bash.Plan.Normalize.Syntax
 import ShellCheck.AST
@@ -36,7 +35,7 @@ normalizeSourceCall callbacks token arguments = case arguments of
     literal <- maybe (reject token "computed-source" "Source requires a literal immutable dependency") (pure . toText) (getLiteralString pathToken)
     when (T.null literal) (reject token "source-target" "Source requires a nonempty target")
     before <- get
-    unless (nResolutionStable before || T.isPrefixOf "/" literal) (reject token "source-resolution-state" "Source resolution follows an unsupported environment mutation")
+    unless (resolutionStable before || T.isPrefixOf "/" literal) (reject token "source-resolution-state" "Source resolution follows an unsupported environment mutation")
     unless
       (isNothing (nFunction before) || T.isPrefixOf "/" literal)
       (reject token "source-function-context" "A function source requires an absolute immutable target independent of invocation cwd")
@@ -53,19 +52,9 @@ normalizeSourceCall callbacks token arguments = case arguments of
     when (name `elem` nSourceStack before) (reject token "source-cycle" "Recursive source cycles are outside the initial envelope")
     root <- maybe (reject token "source-parse" "Dependency has no parse root") pure (prRoot parsed)
     scopedControl (Control.withSourceControl (if any P.guaranteesField argvValue then Control.OwnSourceArguments else Control.BorrowCallerArguments)) $ \bodyRoot _ -> do
-      modify'
-        ( \s ->
-            updateNormalization (\currentContext -> currentContext {contextDocument = Just text, contextPositions = prTokenPositions parsed, contextRuntimeOrigin = origin, contextSourceStack = nSourceStack before <> [name]}) (\currentFacts -> currentFacts {factSourceReturns = mempty}) (\currentDiscoveries -> currentDiscoveries {discoveredAllFunctions = nAllFunctions s <> functionNames root, discoveredReserved = nReserved s <> sourceNames root}) s
-        )
+      modify' (enterBody (SourcedBody (SourcedDocument text (prTokenPositions parsed) origin name (functionNames root) (sourceNames root))))
       body <- sourceStatement callbacks root
       after <- get
-      let joined = foldl' joinSourceExit after (nSourceReturns after)
-          restored =
-            updateNormalization
-              (\context -> context {contextDocument = nDocument before, contextPositions = nPositions before, contextRuntimeOrigin = nRuntimeOrigin before, contextSourceStack = nSourceStack before})
-              (\facts -> facts {factSourceReturns = nSourceReturns before})
-              id
-              (rebaseNormalization (nControl before) joined)
-          owned = P.scopedBody bodyRoot [body]
-      pure (P.SourceBody request owned, restored)
+      let owned = P.scopedBody bodyRoot [body]
+      pure (P.SourceBody request owned, leaveSource before after)
   [] -> reject token "source-target" "Source requires a target operand"

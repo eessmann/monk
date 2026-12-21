@@ -194,14 +194,20 @@ The chosen dependency exception and public API changes are described in the
 
 ## Concrete implementation owners
 
-`Language.Bash.Plan.Normalize` owns syntax/context admission and finite flow
-joins. Its `Context`, `Flow`, `Words`, `Commands`, `Control` and `Sources`
-modules separate immutable inputs, finite facts and source suspension from
-syntax orchestration. Scope-indexed statements retain loop, return and argv
-witnesses; body kinds distinguish functions, sources, children and callbacks.
-Entry bodies additionally retain the exact compilation owner and entry contract.
-Dense-array updates prove and apply their shape transition in the current flow
-world after normalizing the operand.
+`Language.Bash.Plan.Normalize` owns syntax/context admission. Its `State`
+module owns the flow facts: an opaque normalization that pairs the read-only
+context with the finite facts and the separate source-suspension discoveries.
+Callers read it through queries and change it only through named transitions:
+assign, unset or forget bindings, invalidate after a function call or ERR
+callback, enter and leave a body of a given kind, record descriptor and
+directory operations, select a branch outcome and join. `Words`, `Commands`,
+`Control` and `Sources` orchestrate syntax over those transitions; the pure
+array-shape algebra stays in `Language.Bash.Plan.Facts`. Scope-indexed
+statements retain loop, return and argv witnesses; body kinds distinguish
+functions, sources, children and callbacks. Entry bodies additionally retain
+the exact compilation owner and entry contract. Every transition opens a fresh
+flow world, and dense-array updates prove and apply their shape transition in
+the current world after normalizing the operand.
 
 `Language.Bash.Plan.Effects` folds that same semantic plan to close child
 captures and finite function dependencies; it does not walk ShellCheck again.

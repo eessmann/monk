@@ -19,19 +19,16 @@ module Language.Bash.Plan.Normalize.Control
 where
 
 import Control.Monad.State.Strict (MonadState (get), gets)
-import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control as Control
-import Language.Bash.Plan.Facts (ArrayShape (UnknownArray))
 import Language.Bash.Plan.Identity
   ( DefinitionIdentity (SourceDefinition),
     occurrenceId,
     sourceId,
   )
 import Language.Bash.Plan.Normalize.Context
-import Language.Bash.Plan.Normalize.Flow
 import Language.Bash.Plan.Normalize.State
 import Monk.Source.Location (SourcePos (..), SourceRange (..))
 import Monk.Translation.Types
@@ -61,24 +58,23 @@ data ControlCallbacks = ControlCallbacks
   }
 
 normalizeLoop :: ControlCallbacks -> Token -> Bool -> [Token] -> [Token] -> Normalize scope (P.StatementNode scope)
-normalizeLoop callbacks token inverted condition body = scopedLoop $ \target before -> do
-  modify' (updateNormalization id (\facts -> facts {factConstants = mempty}) id)
+normalizeLoop callbacks token inverted condition body = scopedLoop ConditionLoop $ \target before -> do
   conditionValue <- traverse (controlStatement callbacks) condition
   bodyValue <- traverse (controlStatement callbacks) body
-  modify' joinContinueNumeric
+  modify' (admitBackedge ConditionLoop)
   after <- get
   unless
-    (nNumeric before `S.isSubsetOf` nNumeric after)
+    (loopPreservesNumeric ConditionLoop before after)
     (reject token "loop-numeric-flow" "Loop body invalidates a numeric fact required by the next iteration")
   checkDirectoryLoop token before after (any varyingSource (conditionValue <> bodyValue))
   let owned = P.whileBody (Control.rootWitness (nControl after)) target conditionValue bodyValue
-  pure (P.WhileLoop inverted owned, loopExit before after)
+  pure (P.WhileLoop inverted owned, leaveLoop before after)
 
 -- A relative dependency cannot freeze the first iteration's cwd when a
 -- directory transition invalidates that fact on the loop backedge.
 checkDirectoryLoop :: Token -> Normalization before -> Normalization after -> Bool -> Normalize scope ()
 checkDirectoryLoop token before after varying = do
-  unless (nArrays before == nArrays after) (reject token "array-loop-shape" "Array shape must remain invariant across loop backedges")
+  unless (sameArrayShapes before after) (reject token "array-loop-shape" "Array shape must remain invariant across loop backedges")
   when
     (nDirectoryFacts before /= nDirectoryFacts after && varying)
     (reject token "source-directory-loop" "A relative source in a directory-changing loop requires an invariant absolute execution cwd")
@@ -121,9 +117,9 @@ normalizeFunctionWith callbacks redirects token name body = do
       source = sourceId (maybe (fromMaybe "<input>" (viaNonEmpty last stack)) (srcFile . rangeStart) location)
   occurrence <- maybe (reject token "definition-occurrence" "Function definition requires a valid parser occurrence identity") pure (occurrenceId definitionId)
   let identity = SourceDefinition source occurrence
-  modify' (\s -> updateNormalization id (\currentFacts -> currentFacts {factFunctions = S.insert name (nFunctions s), factLocalFunctions = S.insert name (nLocalFunctions s), factDefinitions = M.insert name identity (nDefinitions s)}) id s)
+  modify' (defineFunction name identity)
   scopedControl (Control.withFunctionControl name) $ \bodyRoot before -> do
-    modify' (\s -> updateNormalization (\currentContext -> currentContext {contextDirect = True}) (\currentFacts -> currentFacts {factConstants = mempty, factNumeric = mempty, factArrays = M.map (const UnknownArray) (nArrays s), factVariables = if entryMode cfg == Sourceable then initializedImports (callerContract cfg) else nVariables s, factLocals = mempty, factContinueNumeric = mempty, factBreakNumeric = mempty, factResolutionStable = True, factCurrentDependencies = mempty}) id s)
+    modify' (enterBody FunctionBody)
     bodyValue <-
       if null redirects
         then case body of
@@ -136,5 +132,4 @@ normalizeFunctionWith callbacks redirects token name body = do
           pure [P.Statement range redirected]
     after <- get
     let owned = P.scopedBody bodyRoot bodyValue
-        restored = updateNormalization id (\currentFacts -> currentFacts {factResolutionFunctions = (if nResolutionStable after && nDirectoryFacts before == nDirectoryFacts after then S.delete else S.insert) name (nResolutionFunctions before), factFunctionDependencies = M.insert name (nCurrentDependencies after) (nFunctionDependencies before), factFunctionBodies = M.insert name owned (nFunctionBodies before), factArrays = M.union (nArrays before) (M.map (const UnknownArray) (nArrays after)), factErrTrapWrites = nErrTrapWrites before <> nErrTrapWrites after}) (\currentDiscoveries -> currentDiscoveries {discoveredReserved = nReserved before <> nReserved after}) before
-    pure (P.DefineFunction name owned, restored)
+    pure (P.DefineFunction name owned, leaveFunction name owned before after)

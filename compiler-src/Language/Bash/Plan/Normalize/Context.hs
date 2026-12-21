@@ -23,7 +23,6 @@ module Language.Bash.Plan.Normalize.Context
     rejectArrayScalar,
     arrayReadable,
     arrayStorage,
-    rememberArray,
     literalName,
     checkedCommand,
     checkedFunctionCommand,
@@ -34,15 +33,13 @@ module Language.Bash.Plan.Normalize.Context
 where
 
 import Control.Monad (ap)
-import Control.Monad.State.Strict (gets)
+import Control.Monad.State.Strict (get, gets)
 import Data.Char (isAlphaNum)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
-import Language.Bash.Plan.Directory qualified as Directory
-import Language.Bash.Plan.Facts (ArrayShape (..), DenseLength (..))
 import Language.Bash.Plan.Normalize.Literal
 import Language.Bash.Plan.Normalize.State
 import Language.Fish.DSL.Executable (commandName)
@@ -88,10 +85,11 @@ scopedControl enter action = StateT $ \before -> enter (nControl before) $ \root
   pure (value, after)
 
 scopedLoop ::
+  LoopKind ->
   (forall scope. Control.LoopTarget scope -> Normalization outer -> Normalize scope (value, Normalization outer)) ->
   Normalize outer value
-scopedLoop action = StateT $ \before -> Control.withLoopControl (nControl before) $ \target control -> do
-  ((value, after), _) <- runStateT (action target before) (enterNormalizationLoop target (rebaseNormalization control before))
+scopedLoop kind action = StateT $ \before -> Control.withLoopControl (nControl before) $ \target control -> do
+  ((value, after), _) <- runStateT (action target before) (enterLoop target kind (rebaseNormalization control before))
   pure (value, after)
 
 documentName :: ParseResult -> Text
@@ -130,18 +128,14 @@ requireSession token = do
   mode <- gets (entryMode . nConfig)
   unless (mode == Standalone) (reject token "session-context" "Owned jobs require standalone execution")
 
-initializedImports :: CallerContract -> S.Set Text
-initializedImports = M.keysSet . M.filter (\(ScalarBinding access _ _) -> access /= OutputBinding) . callerVariables
-
 readBinding :: Token -> Text -> Normalize scope ()
 readBinding token name = do
   cfg <- gets nConfig
   let directoryRead = maybe False (\permissions -> case name of "PWD" -> directoryPwd permissions `elem` [ReadDirectory, ReadWriteDirectory]; "OLDPWD" -> directoryOldpwd permissions `elem` [ReadDirectory, ReadWriteDirectory]; _ -> False) (callerDirectory (callerContract cfg))
   when (entryMode cfg == Sourceable && name /= "#" && not directoryRead) $ do
-    locals <- gets nLocals
-    initialized <- gets nVariables
+    flow <- get
     unless
-      (S.member name locals || (M.member name (callerVariables (callerContract cfg)) && S.member name initialized))
+      (isLocal flow name || (M.member name (callerVariables (callerContract cfg)) && isInitialized flow name))
       (reject token "undeclared-binding-read" "Sourceable reads require a declared initialized scalar binding")
 
 storageFor :: Token -> Bool -> Text -> Normalize scope P.Storage
@@ -149,13 +143,13 @@ storageFor token local name = do
   when (name == "PWD") (reject token "directory-pwd-write" "Direct PWD mutation is outside the stable directory contract")
   cfg <- gets nConfig
   when (stableDirectoryEnabled cfg && local && name == "OLDPWD") (reject token "directory-oldpwd-scope" "Stable directory state requires a global OLDPWD")
-  when (name == "OLDPWD") $ modify' (\flow -> updateNormalization id (\currentFacts -> currentFacts {factDirectoryFacts = (nDirectoryFacts flow) {Directory.directoryPreviousProved = False}}) id flow)
+  when (name == "OLDPWD") $ modify' (recordDirectory PreviousDirectoryWritten)
   when (stableDirectoryEnabled cfg && name `elem` ["CDPATH", "dirstack"]) (reject token "directory-state-write" "Direct directory contract state mutation is not represented")
   when
     (entryMode cfg == Sourceable && name == "IFS")
     (reject token "sourceable-ifs-effect" "Persistent caller IFS effects are not yet represented by the sourceable contract")
   active <- gets nFunction
-  locals <- gets nLocals
+  local' <- gets (`isLocal` name)
   if local
     then pure P.Local
     else
@@ -165,7 +159,7 @@ storageFor token local name = do
           if name == "OLDPWD" && maybe False ((`elem` [WriteDirectory, ReadWriteDirectory]) . directoryOldpwd) (callerDirectory (callerContract cfg))
             then pure P.Global
             else
-              if S.member name locals
+              if local'
                 then pure P.Visible
                 else case M.lookup name (callerVariables (callerContract cfg)) of
                   Just (ScalarBinding access scope exported)
@@ -175,16 +169,14 @@ storageFor token local name = do
 
 rejectArrayScalar :: Token -> Text -> Normalize scope ()
 rejectArrayScalar token name = do
-  arrays <- gets nArrays
-  when (M.member name arrays) (reject token "array-scalar-operation" "This scalar operation does not preserve indexed array storage")
+  array <- gets (`isArray` name)
+  when array (reject token "array-scalar-operation" "This scalar operation does not preserve indexed array storage")
 
 arrayReadable :: Token -> Text -> Normalize scope ()
 arrayReadable token name = do
   checkedName token name
-  arrays <- gets nArrays
-  case M.lookup name arrays of
-    Just (DenseArray _) -> pure ()
-    _ -> reject token "array-shape" "An indexed array read requires proved owned dense storage"
+  dense <- gets (`isDenseArray` name)
+  unless dense (reject token "array-shape" "An indexed array read requires proved owned dense storage")
 
 arrayStorage :: Token -> Bool -> Text -> Normalize scope P.Storage
 arrayStorage token local name = do
@@ -195,9 +187,6 @@ arrayStorage token local name = do
   checkedName token name
   when (name `elem` resolutionVariables || name `elem` ["IFS", "PWD", "OLDPWD"]) (reject token "array-special-binding" "Special shell state cannot use ordinary indexed array storage")
   storageFor token local name
-
-rememberArray :: Text -> DenseLength -> Normalize scope ()
-rememberArray name size = modify' (\flow -> updateNormalization id (\currentFacts -> currentFacts {factArrays = M.insert name (DenseArray size) (nArrays flow), factVariables = S.insert name (nVariables flow), factNumeric = S.delete name (nNumeric flow), factConstants = M.delete name (nConstants flow)}) id flow)
 
 literalName :: Token -> Token -> Normalize scope Text
 literalName parent token = case getLiteralString token of
@@ -222,10 +211,7 @@ checkedName token name = do
   when
     (not (stable && name == "PWD") && name `elem` ["fish_read_limit", "_", "status", "pipestatus", "argv", "fish_pid", "last_pid", "version", "SHLVL", "PWD", "PPID", "UID", "EUID", "RANDOM", "SRANDOM", "SECONDS", "LINENO", "SHELLOPTS", "BASHOPTS"])
     (reject token "reserved-binding" "This Bash name conflicts with target shell state")
-  modify' (\s -> updateNormalization id id (\currentDiscoveries -> currentDiscoveries {discoveredReserved = S.insert name (nReserved s)}) s)
-
-resolutionVariables :: [Text]
-resolutionVariables = ["PATH", "CDPATH", "HOME", "OLDPWD"]
+  modify' (reserveName name)
 
 descriptorNumber :: Token -> Text -> Normalize scope Int
 descriptorNumber token value = do
