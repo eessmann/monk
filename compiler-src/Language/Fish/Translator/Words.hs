@@ -105,7 +105,7 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
         target <- bindingName name
         lowerQuotedFields "array" target before after force
 
-    lowerQuotedFields :: Text -> Identifier -> P.Scalar -> P.Scalar -> Bool -> Materialize scope (Region.ClosedFields FieldSequence)
+    lowerQuotedFields :: Identifier -> Identifier -> P.Scalar -> P.Scalar -> Bool -> Materialize scope (Region.ClosedFields FieldSequence)
     lowerQuotedFields role target before after force = do
       prefix <- lowerScalar before
       savedPrefix <- fresh (role <> "_prefix")
@@ -134,7 +134,7 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
       pure $ renderEmission $ do
         fields <- Region.fieldsEmission arguments
         let operands = [arg (ExprVariable (VarAll target)) | append] <> map argumentExpression fields
-        pure (arrayWrite storage (identifierText target) (identifierText target) operands <> [status | not grouped])
+        pure (arrayWrite storage target (identifierText target) operands <> [status | not grouped])
 
     captureList :: Identifier -> FishExpr (TList TStr) -> [FishStatement]
     captureList name expression =
@@ -268,7 +268,7 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
         let exists = builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral (identifierText target <> "[1]"))]
             nonempty = builtin "test" [arg (ExprLiteral "-n"), arg (scalarVar target)]
             predicate = if nullSensitive then [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf exists) [JCAnd (jobOf nonempty)]))] else [exists]
-            otherwiseBody = renderEmission (fmap (\expression -> [assign [] temporary expression] <> (if assignValue then Binding.writeBinding (Binding.bindingRuntime (framePrefix frame) (identifierText target)) storage (scalarVar temporary) else [])) value)
+            otherwiseBody = renderEmission (fmap (\expression -> [assign [] temporary expression] <> (if assignValue then Binding.writeBinding (Binding.bindingRuntime frame target) storage (scalarVar temporary) else [])) value)
         pure (emit [assign [SetLocal] temporary (ExprLiteral ""), ifStatements predicate [assign [] temporary (scalarVar target)] otherwiseBody] >> pure (scalarVar temporary))
       P.ArithmeticValue site expression bindings -> do
         result <- arithmeticMaterialization expression bindings
@@ -295,10 +295,10 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
         P.DeclareLocal freshBinding name _ -> do
           target <- bindingName name
           temporary <- fresh "binding"
-          pure (Binding.declareLocal (identifierText temporary) (Binding.bindingRuntime (framePrefix frame) (identifierText target)) freshBinding value)
+          pure (Binding.declareLocal temporary (Binding.bindingRuntime frame target) freshBinding value)
         P.DeclareExport storage name _ -> do
           target <- bindingName name
-          pure (Binding.declareExport (Binding.bindingRuntime (framePrefix frame) (identifierText target)) storage value)
+          pure (Binding.declareExport (Binding.bindingRuntime frame target) storage value)
       status <- setSourceStatus (ExprLiteral "0")
       pure $ renderEmission $ do
         traverse_ (\(emission, _, _) -> emission) frozen

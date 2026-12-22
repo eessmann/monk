@@ -21,42 +21,44 @@ where
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
+import Language.Fish.DSL.Executable (OwnedName, ownedCommand, ownedIdentifier)
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Directory qualified as Directory
 import Language.Fish.Translator.Frame
-import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
 import Language.Fish.Translator.Statement
 import Monk.Translation.Types
 import Prelude hiding (first)
 
 -- | The wrapper is the entry helper for a sourced artifact, or a fresh
--- function-entry name for a sourceable function body.
-sourceableEntry :: TranslateConfig -> S.Set NativeOperation -> Frame -> Text -> FishExpr TStr -> Text -> [Text] -> [FishStatement] -> [FishStatement] -> [FishStatement]
-sourceableEntry cfg nativeOperations frame identityTag incomingValue wrapper moduleFunctions helpers body =
+-- function-entry name for a sourceable function body. The bindings cover every
+-- caller contract variable.
+sourceableEntry :: TranslateConfig -> S.Set Identifier -> S.Set NativeOperation -> Frame -> Text -> FishExpr TStr -> OwnedName -> [Text] -> [FishStatement] -> [FishStatement] -> [FishStatement]
+sourceableEntry cfg bindings nativeOperations frame identityTag incomingValue wrapper moduleFunctions helpers body =
   [assign [SetLocal] (slot frame SlotIncoming) incomingValue]
     <> privateGuardsWithCaptured guardFailure captured frame (slotName frame SlotIncoming) markerGuards
   where
-    markerGuards = foldr (\name next -> guardWhen (builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral name)]) ("reserved launcher metadata " <> name) next) (callerGuards (callerContract cfg) execution) ["MONK_LAUNCH_ORIGINAL", "MONK_LAUNCH_WRAPPER"]
-    captured = [slotName frame SlotNativePath | wrapper /= helperName frame EntryHelper && not (S.null nativeOperations)]
+    markerGuards = foldr (\name next -> guardWhen (queryVariable [] name) ("reserved launcher metadata " <> identifierText name) next) (callerGuards bindings (callerContract cfg) execution) ["MONK_LAUNCH_ORIGINAL", "MONK_LAUNCH_WRAPPER"]
+    captured = [slotName frame SlotNativePath | wrapper /= helperFunction frame EntryHelper && not (S.null nativeOperations)]
+    wrapperName = identifierText (ownedIdentifier wrapper)
     finish = helperName frame FinishHelper
     execution =
-      [ Stmt (Function (MkFishFunction wrapper [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE bodyExecution))),
-        Stmt (Command (compilerCommandName wrapper) [arg (ExprVariable (VarAll "argv"))]),
+      [ Stmt (Function (MkFishFunction wrapperName [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE bodyExecution))),
+        callFunction (ownedCommand wrapper) [arg (listVar "argv")],
         assign [SetLocal] (slot frame SlotResult) (scalarVar "status"),
-        builtin "functions" (map (arg . ExprLiteral) ("--erase" : wrapper : (helperNames helpers <> moduleFunctions))),
+        builtin "functions" (map (arg . ExprLiteral) ("--erase" : wrapperName : (helperNames helpers <> moduleFunctions))),
         Stmt
           ( Function
               ( MkFishFunction
                   finish
                   []
                   []
-                  ( builtin "functions" [arg (ExprLiteral "--erase"), arg (ExprLiteral finish)]
-                      :| [Stmt (ReturnScalar (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 1)))))]
+                  ( builtin "functions" [literalArg "--erase", arg (ExprLiteral finish)]
+                      :| [Stmt (ReturnScalar (elementVar "argv" 1))]
                   )
               )
           ),
-        Stmt (Command (helperCommand frame FinishHelper) [arg (slotValue frame SlotResult)])
+        callFunction (helperCommand frame FinishHelper) [arg (slotValue frame SlotResult)]
       ]
     bodyExecution =
       NativeRuntime.nativeRuntimeSetup cfg frame nativeOperations
@@ -79,7 +81,7 @@ helperNames statements = [funcName function | Stmt (Function function) <- statem
 
 boundaryFailure :: Text -> [FishStatement]
 boundaryFailure message =
-  [ builtin "printf" [arg (ExprLiteral "%s\n"), arg (ExprLiteral ("monk: caller contract failed: " <> message)), RedirectVal (DuplicateRedirect 1 WriteTo 2)],
+  [ builtin "printf" [literalArg "%s\n", arg (ExprLiteral ("monk: caller contract failed: " <> message)), RedirectVal (DuplicateRedirect 1 WriteTo 2)],
     Stmt (ReturnScalar (ExprLiteral "125"))
   ]
 
@@ -88,7 +90,7 @@ boundaryFailure message =
 guardFailure :: Text -> [FishStatement]
 guardFailure message =
   take 1 (boundaryFailure message)
-    <> [external "fish" [arg (ExprLiteral "--no-config"), arg (ExprLiteral "-c"), arg (ExprLiteral "exit 125")]]
+    <> [external "fish" [literalArg "--no-config", literalArg "-c", literalArg "exit 125"]]
 
 guardWhen :: FishStatement -> Text -> [FishStatement] -> [FishStatement]
 guardWhen predicate message next = [ifStatements [predicate] (guardFailure message) next]
@@ -102,10 +104,10 @@ privateGuardsWithCaptured failure captured frame incoming next =
 
 privateGuardChecks :: [Text] -> Frame -> Text -> [(FishStatement, Text)]
 privateGuardChecks captured frame incoming =
-  [ (namesMatch (builtin "functions" [arg (ExprLiteral "--all"), arg (ExprLiteral "--names")]) [], "private function namespace is occupied"),
+  [ (namesMatch (builtin "functions" [literalArg "--all", literalArg "--names"]) [], "private function namespace is occupied"),
     ( namesMatch
-        (builtin "set" [arg (ExprLiteral "--names")])
-        [PipeTo [] (builtin "string" [arg (ExprLiteral "match"), arg (ExprLiteral "--invert"), arg (ExprLiteral "--regex"), arg (ExprLiteral "--"), arg (ExprLiteral ("^(" <> T.intercalate "|" excluded <> ")$"))]) | not (null excluded)],
+        (builtin "set" [literalArg "--names"])
+        [PipeTo [] (builtin "string" [literalArg "match", literalArg "--invert", literalArg "--regex", literalArg "--", arg (ExprLiteral ("^(" <> T.intercalate "|" excluded <> ")$"))]) | not (null excluded)],
       "private variable namespace is occupied"
     )
   ]
@@ -118,13 +120,13 @@ privateGuardChecks captured frame incoming =
                 False
                 []
                 producer
-                (middle <> [PipeTo [] (builtin "string" [arg (ExprLiteral "match"), arg (ExprLiteral "--quiet"), arg (ExprLiteral "--"), arg (ExprLiteral (framePrefix frame <> "*"))])])
+                (middle <> [PipeTo [] (builtin "string" [literalArg "match", literalArg "--quiet", literalArg "--", arg (ExprLiteral (framePrefix frame <> "*"))])])
             )
         )
 
 -- Standalone execution admits only represented environment scalars for
 -- relevant source bindings. Unrelated interactive state is immaterial.
-standaloneGuards :: Frame -> S.Set Text -> [FishStatement] -> [FishStatement]
+standaloneGuards :: Frame -> S.Set Identifier -> [FishStatement] -> [FishStatement]
 standaloneGuards frame bindings next =
   [ifStatements [predicate] (standaloneFailure message) [] | (predicate, message) <- privateGuardChecks [] frame ""]
     <> standaloneBindingGuards bindings
@@ -132,42 +134,40 @@ standaloneGuards frame bindings next =
 
 standaloneFailure :: Text -> [FishStatement]
 standaloneFailure message =
-  [ builtin "printf" [arg (ExprLiteral "%s\n"), arg (ExprLiteral ("monk: runtime contract failed: " <> message)), RedirectVal (DuplicateRedirect 1 WriteTo 2)],
-    builtin "exit" [arg (ExprLiteral "125")]
+  [ builtin "printf" [literalArg "%s\n", arg (ExprLiteral ("monk: runtime contract failed: " <> message)), RedirectVal (DuplicateRedirect 1 WriteTo 2)],
+    builtin "exit" [literalArg "125"]
   ]
 
 -- These checks can terminate their owned standalone process directly. Keeping
 -- their continuation flat makes each boundary obligation visible only once.
-standaloneBindingGuards :: S.Set Text -> [FishStatement]
+standaloneBindingGuards :: S.Set Identifier -> [FishStatement]
 standaloneBindingGuards bindings = concatMap bindingGuard (S.toAscList (S.delete "IFS" bindings))
   where
     rejectWhen predicate message = ifStatements [predicate] (standaloneFailure message) []
     require predicate message = ifStatements [predicate] [] (standaloneFailure message)
-    query flags name = builtin "set" (map (arg . ExprLiteral) ("--query" : flags <> [name]))
     bindingGuard name =
-      [ rejectWhen (query ["--universal"] name) ("universal binding " <> name),
-        rejectWhen (query ["--path"] name) ("path binding " <> name),
-        ifStatements [query [] name] (shape name) []
+      [ rejectWhen (queryVariable ["--universal"] name) ("universal binding " <> identifierText name),
+        rejectWhen (queryVariable ["--path"] name) ("path binding " <> identifierText name),
+        ifStatements [queryVariable [] name] (shape name) []
       ]
     shape name =
-      let count = ExprQuotedCommandSubst (builtin "count" [arg (ExprVariable (VarAll (compilerIdentifier name)))] :| [])
-       in [ require (testEquals count "1") ("non-scalar binding " <> name),
-            rejectWhen (query ["--local"] name) ("local binding " <> name),
-            require (query ["--export"] name) ("non-environment binding " <> name)
-          ]
+      [ require (testEquals (countOf name) "1") ("non-scalar binding " <> identifierText name),
+        rejectWhen (queryVariable ["--local"] name) ("local binding " <> identifierText name),
+        require (queryVariable ["--export"] name) ("non-environment binding " <> identifierText name)
+      ]
 
 sessionEnvironmentGuards :: [FishStatement]
 sessionEnvironmentGuards =
-  [ ifStatements [builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral name)]] (standaloneFailure ("private session binding " <> name)) []
+  [ ifStatements [queryVariable [] name] (standaloneFailure ("private session binding " <> identifierText name)) []
   | name <- ["MONK_SESSION_SOCKET", "MONK_SESSION_TOKEN", "MONK_SESSION_REPLY", "MONK_SESSION_FDS"]
   ]
 
 -- Arrays are owned by the translated program. An ambient scalar with the same
 -- name carries export attributes which are outside this initial contract.
-standaloneArrayGuards :: S.Set Text -> [FishStatement]
+standaloneArrayGuards :: S.Set Identifier -> [FishStatement]
 standaloneArrayGuards = concatMap checkArray . S.toAscList
   where
-    checkArray name = [ifStatements [builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral name)]] (standaloneFailure ("preexisting array binding " <> name)) []]
+    checkArray name = [ifStatements [queryVariable [] name] (standaloneFailure ("preexisting array binding " <> identifierText name)) []]
 
 -- Each check has a bounded body and succeeds with status zero. The conjunction
 -- stops at the first failed check, preserving its status, and owns one copy of
@@ -186,33 +186,31 @@ guardSequence (first : rest) next =
       )
   ]
 
-callerGuards :: CallerContract -> [FishStatement] -> [FishStatement]
-callerGuards contract =
+callerGuards :: S.Set Identifier -> CallerContract -> [FishStatement] -> [FishStatement]
+callerGuards bindings contract =
   guardSequence
-    ( [variableGuard binding [builtin "true" []] | binding <- M.toList (callerVariables contract)]
+    ( [variableGuard name binding [builtin "true" []] | name <- S.toAscList bindings, Just binding <- [M.lookup (identifierText name) (callerVariables contract)]]
         <> [functionGuard imported [builtin "true" []] | imported <- M.elems (callerFunctions contract)]
     )
   where
-    query flags name = builtin "set" (map (arg . ExprLiteral) ("--query" : flags <> [name]))
     functionGuard imported =
       guardUnless
-        (builtin "functions" [arg (ExprLiteral "--query"), arg (ExprLiteral (functionTarget imported))])
+        (builtin "functions" [literalArg "--query", arg (ExprLiteral (functionTarget imported))])
         ("missing imported function " <> functionTarget imported)
-    variableGuard (name, ScalarBinding access scope exported) remaining =
-      guardWhen (query ["--universal"] name) ("universal binding " <> name) $
-        (if scope == GlobalBinding then guardWhen (query ["--local"] name) ("local shadow of global " <> name) else id)
+    variableGuard name (ScalarBinding access scope exported) remaining =
+      guardWhen (queryVariable ["--universal"] name) ("universal binding " <> identifierText name) $
+        (if scope == GlobalBinding then guardWhen (queryVariable ["--local"] name) ("local shadow of global " <> identifierText name) else id)
           [ ifStatements
-              [query scopeFlags name]
+              [queryVariable scopeFlags name]
               shape
-              (if access == OutputBinding && scope == GlobalBinding && exported == UnexportedBinding then remaining else guardFailure ("missing scalar " <> name))
+              (if access == OutputBinding && scope == GlobalBinding && exported == UnexportedBinding then remaining else guardFailure ("missing scalar " <> identifierText name))
           ]
       where
         scopeFlags = ["--global" | scope == GlobalBinding]
-        cardinality = ExprQuotedCommandSubst (builtin "count" [arg (ExprVariable (VarAll (compilerIdentifier name)))] :| [])
         shape =
-          guardUnless (testEquals cardinality "1") ("non-scalar binding " <> name) $
-            guardWhen (query (scopeFlags <> ["--path"]) name) ("path binding " <> name) $
+          guardUnless (testEquals (countOf name) "1") ("non-scalar binding " <> identifierText name) $
+            guardWhen (queryVariable (scopeFlags <> ["--path"]) name) ("path binding " <> identifierText name) $
               (if exported == ExportedBinding then guardUnless else guardWhen)
-                (query (scopeFlags <> ["--export"]) name)
-                ("export attribute mismatch for " <> name)
+                (queryVariable (scopeFlags <> ["--export"]) name)
+                ("export attribute mismatch for " <> identifierText name)
                 remaining

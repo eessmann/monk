@@ -16,103 +16,104 @@ module Language.Fish.Translator.Binding
   )
 where
 
-import Data.List.NonEmpty qualified as NE
 import Data.Set qualified as S
 import Language.Bash.Plan qualified as P
 import Language.Fish.DSL.Internal
-import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
+import Language.Fish.DSL.Name (numberedIdentifier)
+import Language.Fish.Translator.Frame (Frame, Slot (SlotBindingEnvironment, SlotBindingExport), slot)
+import Language.Fish.Translator.Statement
 
 data BindingRuntime = BindingRuntime
-  { scalarName :: Text,
-    exportName :: Text,
-    fallbackName :: Text
+  { scalarName :: Identifier,
+    exportName :: Identifier,
+    fallbackName :: Identifier
   }
   deriving stock (Eq, Show)
 
-bindingRuntime :: Text -> Text -> BindingRuntime
-bindingRuntime prefix name = BindingRuntime name (prefix <> "binding_export_" <> name) (prefix <> "binding_environment_" <> name)
+bindingRuntime :: Frame -> Identifier -> BindingRuntime
+bindingRuntime frame name = BindingRuntime name (slot frame (SlotBindingExport name)) (slot frame (SlotBindingEnvironment name))
 
-bindingRuntimeNames :: BindingRuntime -> Set Text
+bindingRuntimeNames :: BindingRuntime -> Set Identifier
 bindingRuntimeNames binding = S.fromList [exportName binding, fallbackName binding]
 
 writeBinding :: BindingRuntime -> P.Storage -> FishExpr TStr -> [FishStatement]
 writeBinding binding storage value =
   let global = globalStorage storage
-      scope = [literal "--global" | global]
-      marker = query (scope <> [literal (exportName binding)])
-      ordinary = conditional (query (scope <> [literal (scalarName binding)])) [builtin "set" (scope <> [literal (scalarName binding), arg value])] [builtin "set" (scope <> [literal "--unpath", literal (scalarName binding), arg value])]
-      marked = builtin "set" (scope <> [arg (scalar (exportName binding)), literal (scalarName binding), arg value])
-      clear = builtin "set" (scope <> [literal (fallbackName binding)])
-      write = conditional marker [marked, clear] [ordinary]
+      scope = ["--global" | global]
+      marker = queryVariable scope (exportName binding)
+      ordinary = ifStatements [queryVariable scope (scalarName binding)] [builtin "set" (map literalArg scope <> [nameArg (scalarName binding), arg value])] [builtin "set" (map literalArg scope <> [literalArg "--unpath", nameArg (scalarName binding), arg value])]
+      marked = builtin "set" (map literalArg scope <> [arg (scalarVar (exportName binding)), nameArg (scalarName binding), arg value])
+      clear = builtin "set" (map literalArg scope <> [nameArg (fallbackName binding)])
+      write = ifStatements [marker] [marked, clear] [ordinary]
    in if global || storage == P.Local
         then [write]
-        else [conditional (query [literal (scalarName binding)]) [write] [builtin "set" [literal "--global", literal "--unpath", literal (scalarName binding), arg value]]]
+        else [ifStatements [queryVariable [] (scalarName binding)] [write] [builtin "set" [literalArg "--global", literalArg "--unpath", nameArg (scalarName binding), arg value]]]
 
 eraseBinding :: BindingRuntime -> [FishStatement]
-eraseBinding binding = [builtin "set" [literal "--erase", literal name] | name <- [scalarName binding, exportName binding, fallbackName binding]]
+eraseBinding binding = [builtin "set" [literalArg "--erase", nameArg name] | name <- [scalarName binding, exportName binding, fallbackName binding]]
 
 -- | The caller has frozen every declaration operand before these actions.
 -- Temporary names are allocated by the materializer, not derived from input.
-declareLocal :: Text -> BindingRuntime -> Bool -> Maybe (FishExpr TStr) -> [FishStatement]
+declareLocal :: Identifier -> BindingRuntime -> Bool -> Maybe (FishExpr TStr) -> [FishStatement]
 declareLocal temporary binding fresh value
   | not fresh = maybe [] (writeBinding binding P.Local) value
   | otherwise =
       let savedFlag = temporary <> "_export"
           savedEnvironment = temporary <> "_environment"
           captureFlag =
-            conditional
-              (query [literal (scalarName binding <> "[1]")])
-              [conditional (query [literal "--export", literal (scalarName binding)]) [set [] savedFlag (ExprLiteral "--export")] []]
-              [conditional (query [literal (exportName binding)]) [set [] savedFlag (scalar (exportName binding))] []]
+            ifStatements
+              [queryElement [] (scalarName binding) 1]
+              [ifStatements [queryVariable ["--export"] (scalarName binding)] [assignUnpath [] savedFlag (ExprLiteral "--export")] []]
+              [ifStatements [queryVariable [] (exportName binding)] [assignUnpath [] savedFlag (scalarVar (exportName binding))] []]
           captureEnvironment =
-            conditional
-              (query [literal (scalarName binding <> "[1]")])
-              [conditional (query [literal "--export", literal (scalarName binding)]) [setList [] savedEnvironment (allValues (scalarName binding))] []]
-              [conditional (query [literal (fallbackName binding <> "[1]")]) [setList [] savedEnvironment (allValues (fallbackName binding))] []]
-          actualFlag = maybe (ExprLiteral "--unexport") (const (scalar savedFlag)) value
+            ifStatements
+              [queryElement [] (scalarName binding) 1]
+              [ifStatements [queryVariable ["--export"] (scalarName binding)] [assignListUnpath [] savedEnvironment (listVar (scalarName binding))] []]
+              [ifStatements [queryElement [] (fallbackName binding) 1] [assignListUnpath [] savedEnvironment (listVar (fallbackName binding))] []]
+          actualFlag = maybe (ExprLiteral "--unexport") (const (scalarVar savedFlag)) value
           actualValues = maybe [] ((: []) . arg) value
-       in [ set [SetLocal] savedFlag (ExprLiteral "--unexport"),
-            setList [SetLocal] savedEnvironment (ExprListLiteral []),
+       in [ assignUnpath [SetLocal] savedFlag (ExprLiteral "--unexport"),
+            assignListUnpath [SetLocal] savedEnvironment (ExprListLiteral []),
             captureFlag,
             captureEnvironment,
-            set [SetLocal] (exportName binding) (scalar savedFlag),
-            setList [SetLocal] (fallbackName binding) (maybe (allValues savedEnvironment) (const (ExprListLiteral [])) value),
-            builtin "set" ([literal "--local", literal "--unpath", arg actualFlag, literal (scalarName binding)] <> actualValues)
+            assignUnpath [SetLocal] (exportName binding) (scalarVar savedFlag),
+            assignListUnpath [SetLocal] (fallbackName binding) (maybe (listVar savedEnvironment) (const (ExprListLiteral [])) value),
+            builtin "set" ([literalArg "--local", literalArg "--unpath", arg actualFlag, nameArg (scalarName binding)] <> actualValues)
           ]
 
 declareExport :: BindingRuntime -> P.Storage -> Maybe (FishExpr TStr) -> [FishStatement]
 declareExport binding storage value =
   let global = globalStorage storage
-      scope = [literal "--global" | global]
-      marker = query (scope <> [literal (exportName binding)])
-      initialized = query (scope <> [literal (scalarName binding <> "[1]")])
-      exportValue = builtin "set" (scope <> [literal "--export", literal (scalarName binding), arg (allValues (scalarName binding))])
-      missing = [builtin "set" [literal "--global", literal "--unexport", literal "--unpath", literal (scalarName binding)], set [SetGlobal] (exportName binding) (ExprLiteral "--export"), setList [SetGlobal] (fallbackName binding) (ExprListLiteral [])]
-      existingUnset = [builtin "set" (scope <> [literal "--unexport", literal (scalarName binding)]), conditional marker [set [SetGlobal | global] (exportName binding) (ExprLiteral "--export")] [set [SetGlobal] (exportName binding) (ExprLiteral "--export"), setList [SetGlobal] (fallbackName binding) (ExprListLiteral [])]]
-      unset = if global then existingUnset else [conditional (query [literal (scalarName binding)]) existingUnset missing]
-      updateFlag = conditional marker [builtin "set" (scope <> [literal (exportName binding), literal "--export"])] []
-   in maybe [] (writeBinding binding storage) value <> [updateFlag, conditional initialized [exportValue] unset]
+      scope = ["--global" | global]
+      marker = queryVariable scope (exportName binding)
+      initialized = queryElement scope (scalarName binding) 1
+      exportValue = builtin "set" (map literalArg scope <> [literalArg "--export", nameArg (scalarName binding), arg (listVar (scalarName binding))])
+      missing = [builtin "set" [literalArg "--global", literalArg "--unexport", literalArg "--unpath", nameArg (scalarName binding)], assignUnpath [SetGlobal] (exportName binding) (ExprLiteral "--export"), assignListUnpath [SetGlobal] (fallbackName binding) (ExprListLiteral [])]
+      existingUnset = [builtin "set" (map literalArg scope <> [literalArg "--unexport", nameArg (scalarName binding)]), ifStatements [marker] [assignUnpath [SetGlobal | global] (exportName binding) (ExprLiteral "--export")] [assignUnpath [SetGlobal] (exportName binding) (ExprLiteral "--export"), assignListUnpath [SetGlobal] (fallbackName binding) (ExprListLiteral [])]]
+      unset = if global then existingUnset else [ifStatements [queryVariable [] (scalarName binding)] existingUnset missing]
+      updateFlag = ifStatements [marker] [builtin "set" (map literalArg scope <> [nameArg (exportName binding), literalArg "--export"])] []
+   in maybe [] (writeBinding binding storage) value <> [updateFlag, ifStatements [initialized] [exportValue] unset]
 
 -- | Execute these actions directly in an owned scope-sharing external wrapper.
 -- Cloning visible slots before conditionals makes their lifetime the wrapper's;
 -- a local introduced inside an if block would disappear before exec.
-environmentShadows :: Text -> [BindingRuntime] -> [FishStatement]
-environmentShadows temporary bindings = concat (zipWith shadow [0 :: Int ..] bindings)
+environmentShadows :: Identifier -> [BindingRuntime] -> [FishStatement]
+environmentShadows temporary bindings = concat (zipWith shadow [0 ..] bindings)
   where
     shadow index binding =
-      let savedFlag = temporary <> "_export_" <> show index
+      let savedFlag = numberedIdentifier (temporary <> "_export_") index
           replace =
-            conditional
-              (query [literal (scalarName binding <> "[1]")])
+            ifStatements
+              [queryElement [] (scalarName binding) 1]
               []
-              [ conditional
-                  (equals (scalar (exportName binding)) "--export")
-                  [conditional (query [literal (fallbackName binding <> "[1]")]) [builtin "set" [literal "--export", literal (scalarName binding), arg (allValues (fallbackName binding))]] []]
+              [ ifStatements
+                  [testEquals (scalarVar (exportName binding)) "--export"]
+                  [ifStatements [queryElement [] (fallbackName binding) 1] [builtin "set" [literalArg "--export", nameArg (scalarName binding), arg (listVar (fallbackName binding))]] []]
                   []
               ]
-       in [ set [SetLocal] savedFlag (ExprLiteral "--unexport"),
-            conditional (query [literal "--export", literal (scalarName binding)]) [set [] savedFlag (ExprLiteral "--export")] [],
-            builtin "set" [literal "--local", literal "--unpath", arg (scalar savedFlag), literal (scalarName binding), arg (allValues (scalarName binding))],
+       in [ assignUnpath [SetLocal] savedFlag (ExprLiteral "--unexport"),
+            ifStatements [queryVariable ["--export"] (scalarName binding)] [assignUnpath [] savedFlag (ExprLiteral "--export")] [],
+            builtin "set" [literalArg "--local", literalArg "--unpath", arg (scalarVar savedFlag), nameArg (scalarName binding), arg (listVar (scalarName binding))],
             replace
           ]
 
@@ -124,35 +125,9 @@ globalStorage = \case
   P.Local -> False
   P.CallerVisible _ -> False
 
-arg :: (Typeable value) => FishExpr value -> ExprOrRedirect
-arg = ExprVal
+-- | Owned scalars never inherit Fish path splitting.
+assignUnpath :: [SetFlag] -> Identifier -> FishExpr TStr -> FishStatement
+assignUnpath flags = assign (SetUnpath : flags)
 
-literal :: Text -> ExprOrRedirect
-literal = arg . ExprLiteral
-
-scalar :: Text -> FishExpr TStr
-scalar = ExprQuotedVariable . VarScalar . compilerIdentifier
-
-allValues :: Text -> FishExpr (TList TStr)
-allValues = ExprVariable . VarAll . compilerIdentifier
-
-builtin :: Text -> [ExprOrRedirect] -> FishStatement
-builtin name = Stmt . Decorated DecBuiltin . Command (compilerCommandName name)
-
-query :: [ExprOrRedirect] -> FishCommand Atomic TStatus
-query values = Decorated DecBuiltin (Command "set" (literal "--query" : values))
-
-equals :: FishExpr TStr -> Text -> FishCommand Atomic TStatus
-equals value expected = Decorated DecBuiltin (Command "test" [arg value, literal "=", literal expected])
-
-set :: [SetFlag] -> Text -> FishExpr TStr -> FishStatement
-set flags name value = setList flags name (ExprListLiteral [value])
-
-setList :: [SetFlag] -> Text -> FishExpr (TList TStr) -> FishStatement
-setList flags name values = Stmt (Decorated DecBuiltin (Set (SetUnpath : flags) (compilerIdentifier name) values))
-
-conditional :: FishCommand grammar TStatus -> [FishStatement] -> [FishStatement] -> FishStatement
-conditional condition yes no =
-  let jobs = MkFishJobList (MkFishJobConjunction Nothing (MkFishJobPipeline False [] (Stmt condition) []) [] NE.:| [])
-      body = fromMaybe (builtin "true" [] NE.:| []) (NE.nonEmpty yes)
-   in Stmt (If jobs body no [])
+assignListUnpath :: [SetFlag] -> Identifier -> FishExpr (TList TStr) -> FishStatement
+assignListUnpath flags = assignList (SetUnpath : flags)

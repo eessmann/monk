@@ -249,6 +249,11 @@ identifier follows from it. The frame derives the global slots a plan's
 effects initialise and the slots a child snapshot carries, which cover every
 initialised slot. It also owns the one `--abi` native call form and the
 inverse recogniser that translation statistics use.
+`Statement` is the only construction kit for compiler-owned Fish: commands,
+assignments, variable references, conditions and bodies. It takes identifiers,
+slots and command names, never raw name text. Source binding and command names
+are parsed when they enter materialization, and temporaries extend the frame's
+owned prefix, so later construction cannot meet an invalid name.
 `Child`, `Session`, `Traps`, `ArithmeticPlan` and `Pattern` implement bounded
 operations. Opcode-indexed session and primitive requests retain mandatory
 operands and structural child bodies. All helpers consume structured operands;

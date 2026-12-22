@@ -4,11 +4,14 @@ module Language.Fish.DSL.Name
   ( Identifier,
     identifier,
     identifierText,
+    numberedIdentifier,
+    encodedIdentifier,
   )
 where
 
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Text qualified as T
+import Numeric (showHex)
 
 newtype Identifier = Identifier Text
   deriving stock (Show, Eq, Ord)
@@ -24,6 +27,15 @@ identifier value = case T.uncons value of
 
 identifierText :: Identifier -> Text
 identifierText (Identifier value) = value
+
+-- | Appending digits cannot invalidate an identifier.
+numberedIdentifier :: Identifier -> Word -> Identifier
+numberedIdentifier (Identifier value) index = Identifier (value <> show index)
+
+-- | Append arbitrary text as underscore-separated hexadecimal code points.
+-- The encoding is injective and uses identifier characters only.
+encodedIdentifier :: Identifier -> Text -> Identifier
+encodedIdentifier (Identifier value) text = Identifier (value <> T.intercalate "_" [toText (showHex (ord character) "") | character <- toString text])
 
 -- Invalid literals cannot produce an identifier or inject shell source.
 -- Applications accepting dynamic names should use 'identifier' explicitly.

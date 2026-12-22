@@ -10,15 +10,14 @@ module Language.Fish.Translator.ArithmeticPlan
 where
 
 import Control.Monad.State.Strict qualified as State
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List.NonEmpty qualified as NE
-import Data.Text qualified as T
 import Language.Bash.Arithmetic.Plan
 import Language.Fish.DSL.Argument (argumentExpression)
 import Language.Fish.DSL.Internal
+import Language.Fish.DSL.Name (numberedIdentifier)
 import Language.Fish.Translator.Frame (Frame, Helper (IntegerHelper), NativeEntry (ThroughHelper), helperCommand, helperName, nativeCall)
-import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
 import Language.Fish.Translator.Primitive qualified as Primitive
+import Language.Fish.Translator.Statement
 import Monk.Runtime.Abi2 (CliOpcode (CliInteger))
 import Monk.Runtime.Integer qualified as Integer
 import Monk.Translation.Types (NativeOperation (NativeInteger), RuntimeRequirement, nativeRuntimeRequirement)
@@ -36,55 +35,52 @@ data ArithmeticMaterialization = MkArithmeticMaterialization
 
 materializeArithmetic ::
   Frame ->
-  Text ->
-  (Text -> FishExpr TStr) ->
-  (Text -> FishExpr TStr -> [FishStatement]) ->
+  Identifier ->
+  (Text -> Either Text (FishExpr TStr)) ->
+  (Text -> FishExpr TStr -> Either Text [FishStatement]) ->
   ArithmeticExpr ->
   Either Text ArithmeticMaterialization
 materializeArithmetic frame prefix getter setter expression
-  | validPrefix prefix,
-    Just value <- constantValue expression =
+  | Just value <- constantValue expression =
       pure (MkArithmeticMaterialization [] (ExprLiteral (show value)) (ExprLiteral (if value == 0 then "1" else "0")) (ExprLiteral "") (ExprLiteral "") [] [])
   | otherwise = materialize
   where
     materialize = do
-      unless (validPrefix prefix) (Left "Arithmetic temporary prefix must be a reserved Fish identifier")
-      let ((statements, value), temporaryCount) = State.runState (lower Nothing (foldConstants expression)) (0 :: Int)
-          initialization = [declare (temporary index) (ExprLiteral "") | index <- [0 .. temporaryCount - 1]]
+      ((statements, value), temporaryCount) <- State.runStateT (lower Nothing (foldConstants expression)) 0
+      let initialization = [declare (temporary index) (ExprLiteral "") | index <- takeWhile (< temporaryCount) [0 ..]]
           status = prefix <> "_status"
           resultName = prefix <> "_result"
-          finish = [guardSuccess [assign resultName value, assign status (ExprLiteral "0"), conditional (equal value (ExprLiteral "0")) [assign status (ExprLiteral "1")] []]]
+          finish = [guardSuccess [store resultName value, store status (ExprLiteral "0"), ifStatements [testEquals value "0"] [store status (ExprLiteral "1")] []]]
       pure
         MkArithmeticMaterialization
           { arithmeticStatements = declare errorName (ExprLiteral "") : declare originName (ExprLiteral "") : declare status (ExprLiteral "2") : declare resultName (ExprLiteral "") : initialization <> statements <> finish,
-            arithmeticValue = variable resultName,
-            arithmeticStatus = variable status,
-            arithmeticError = variable errorName,
-            arithmeticErrorOrigin = variable originName,
+            arithmeticValue = scalarVar resultName,
+            arithmeticStatus = scalarVar status,
+            arithmeticError = scalarVar errorName,
+            arithmeticErrorOrigin = scalarVar originName,
             arithmeticHelpers = [helperDefinition | temporaryCount > 0],
             arithmeticRequirements = [nativeRuntimeRequirement NativeInteger "Bash signed-64-bit integer primitives" | temporaryCount > 0]
           }
     errorName = prefix <> "_error"
     originName = prefix <> "_error_origin"
-    temporary index = prefix <> "_v" <> show index
+    temporary = numberedIdentifier (prefix <> "_v")
     fresh = do
       index <- State.get
       State.put (index + 1)
       pure (temporary index)
-    guardSuccess = conditional (equal (variable errorName) (ExprLiteral "")) `flip` []
-    retainOrigin origin = assign originName (ExprLiteral (maybe "" (\(MkArithmeticOrigin tokenIdentity) -> show tokenIdentity) origin))
-    failure origin code = [assign errorName (ExprLiteral code), retainOrigin origin]
-    operation :: Maybe ArithmeticOrigin -> Primitive.Primitive CliInteger -> State.State Int ([FishStatement], FishExpr TStr)
+    guardSuccess = ifStatements [testEquals (scalarVar errorName) ""] `flip` []
+    retainOrigin origin = store originName (ExprLiteral (maybe "" (\(MkArithmeticOrigin tokenIdentity) -> show tokenIdentity) origin))
+    failure origin code = [store errorName (ExprLiteral code), retainOrigin origin]
+    operation :: Maybe ArithmeticOrigin -> Primitive.Primitive CliInteger -> Lowering ([FishStatement], FishExpr TStr)
     operation origin request = do
       valueName <- fresh
       packetName <- fresh
-      let packet = ExprVariable (VarAll (compilerIdentifier packetName))
-          member index = ExprQuotedVariable (VarIndex (compilerIdentifier packetName) (IndexSingle (ExprNumLiteral index)))
-          capture = Stmt (builtin "set" [ExprVal (ExprLiteral packetName), ExprVal (ExprCommandSubst (Stmt (Command (helperCommand frame IntegerHelper) (map argumentExpression (Primitive.primitiveFields request))) NE.:| []))])
-          validPacket = builtin "test" [ExprVal (ExprCommandSubst (Stmt (builtin "count" [ExprVal packet]) NE.:| [])), ExprVal (ExprLiteral "="), ExprVal (ExprLiteral "3")]
-          accepted = conditional (equal (member 1) (ExprLiteral "ok")) [assign valueName (member 2)] [assign errorName (member 3), retainOrigin origin]
-      pure ([guardSuccess [capture, conditional validPacket [accepted] (failure origin "runtime-helper-failure")]], variable valueName)
-    lower :: Maybe ArithmeticOrigin -> ArithmeticExpr -> State.State Int ([FishStatement], FishExpr TStr)
+      let member = elementVar packetName
+          capture = builtin "set" [nameArg packetName, arg (ExprCommandSubst (callFunction (helperCommand frame IntegerHelper) (map argumentExpression (Primitive.primitiveFields request)) :| []))]
+          validPacket = builtin "test" [arg (ExprCommandSubst (builtin "count" [arg (listVar packetName)] :| [])), literalArg "=", literalArg "3"]
+          accepted = ifStatements [testEquals (member 1) "ok"] [store valueName (member 2)] [store errorName (member 3), retainOrigin origin]
+      pure ([guardSuccess [capture, ifStatements [validPacket] [accepted] (failure origin "runtime-helper-failure")]], scalarVar valueName)
+    lower :: Maybe ArithmeticOrigin -> ArithmeticExpr -> Lowering ([FishStatement], FishExpr TStr)
     lower origin candidate
       | Just count <- pureCost candidate,
         count >= 1 = do
@@ -97,7 +93,9 @@ materializeArithmetic frame prefix getter setter expression
     pureFrames origin = \case
       ArithmeticLocated location inner -> pureFrames (Just location) inner
       ArithmeticLiteral value -> pure ([], Primitive.PushInteger (ExprLiteral (show (wrapInteger value))))
-      ArithmeticVariable name -> pure ([], Primitive.PushInteger (getter name))
+      ArithmeticVariable name -> do
+        value <- lift (getter name)
+        pure ([], Primitive.PushInteger value)
       ArithmeticUnary operator inner -> do
         (before, frames) <- pureFrames origin inner
         pure (before, Primitive.ApplyUnary operator frames)
@@ -111,7 +109,7 @@ materializeArithmetic frame prefix getter setter expression
     lowerNode origin = \case
       ArithmeticLocated location inner -> lower (Just location) inner
       ArithmeticLiteral value -> pure ([], ExprLiteral (show (wrapInteger value)))
-      ArithmeticVariable name -> operation origin (Primitive.ReadInteger (getter name))
+      ArithmeticVariable name -> lift (getter name) >>= operation origin . Primitive.ReadInteger
       ArithmeticUnary operator inner -> do
         (before, value) <- lower origin inner
         (after, result) <- operation origin (Primitive.UnaryInteger operator value)
@@ -125,23 +123,26 @@ materializeArithmetic frame prefix getter setter expression
         pure (beforeLeft <> beforeRight <> after, result)
       ArithmeticAssign name Nothing right -> do
         (before, result) <- lower origin right
-        pure (before <> [guardSuccess (setter name result)], result)
+        write <- lift (setter name result)
+        pure (before <> [guardSuccess write], result)
       ArithmeticAssign name (Just operator) right -> do
         (beforeLeft, leftValue) <- lower origin (ArithmeticVariable name)
         (beforeRight, rightValue) <- lower origin right
         (after, result) <- operation origin (Primitive.BinaryInteger operator leftValue rightValue)
-        pure (beforeLeft <> beforeRight <> after <> [guardSuccess (setter name result)], result)
+        write <- lift (setter name result)
+        pure (beforeLeft <> beforeRight <> after <> [guardSuccess write], result)
       ArithmeticUpdate position direction name -> do
         (before, oldValue) <- lower origin (ArithmeticVariable name)
         (after, newValue) <- operation origin (Primitive.BinaryInteger (if direction == Increment then Add else Subtract) oldValue (ExprLiteral "1"))
-        pure (before <> after <> [guardSuccess (setter name newValue)], if position == PrefixUpdate then newValue else oldValue)
-      ArithmeticConditional condition yes no -> do
-        (before, conditionValue) <- lower origin condition
+        write <- lift (setter name newValue)
+        pure (before <> after <> [guardSuccess write], if position == PrefixUpdate then newValue else oldValue)
+      ArithmeticConditional predicate yes no -> do
+        (before, conditionValue) <- lower origin predicate
         (yesStatements, yesValue) <- lower origin yes
         (noStatements, noValue) <- lower origin no
         result <- fresh
-        let choose = conditional (notEqual conditionValue (ExprLiteral "0")) (yesStatements <> [guardSuccess [assign result yesValue]]) (noStatements <> [guardSuccess [assign result noValue]])
-        pure (before <> [guardSuccess [choose]], variable result)
+        let branch = ifStatements [testDiffers conditionValue "0"] (yesStatements <> [guardSuccess [store result yesValue]]) (noStatements <> [guardSuccess [store result noValue]])
+        pure (before <> [guardSuccess [branch]], scalarVar result)
       ArithmeticSequence values -> do
         evaluated <- traverse (lower origin) values
         pure (concatMap fst (toList evaluated), snd (NE.last evaluated))
@@ -150,9 +151,9 @@ materializeArithmetic frame prefix getter setter expression
       (beforeRight, rightValue) <- lower origin right
       result <- fresh
       let shortValue = if truthy then "1" else "0"
-          continue = beforeRight <> [guardSuccess [assign result (ExprLiteral "0"), conditional (notEqual rightValue (ExprLiteral "0")) [assign result (ExprLiteral "1")] []]]
-          shortCondition = (if truthy then notEqual else equal) leftValue (ExprLiteral "0")
-      pure (beforeLeft <> [guardSuccess [conditional shortCondition [assign result (ExprLiteral shortValue)] continue]], variable result)
+          continue = beforeRight <> [guardSuccess [store result (ExprLiteral "0"), ifStatements [testDiffers rightValue "0"] [store result (ExprLiteral "1")] []]]
+          shortCondition = (if truthy then testDiffers else testEquals) leftValue "0"
+      pure (beforeLeft <> [guardSuccess [ifStatements [shortCondition] [store result (ExprLiteral shortValue)] continue]], scalarVar result)
     helperDefinition =
       Stmt
         ( Function
@@ -166,46 +167,25 @@ materializeArithmetic frame prefix getter setter expression
                         ( MkFishJobPipeline
                             False
                             []
-                            (Stmt (Decorated DecBuiltin (Command "printf" [ExprVal (ExprLiteral "%s\\0"), ExprVal (ExprVariable (VarAll "argv"))])))
+                            (builtin "printf" [literalArg "%s\\0", arg (listVar "argv")])
                             [PipeTo [] (nativeCall frame ThroughHelper CliInteger [])]
                         )
                     )
-                    NE.:| []
+                    :| []
               }
         )
 
-validPrefix :: Text -> Bool
-validPrefix text =
-  case T.uncons text of
-    Just (firstCharacter, rest) -> initial firstCharacter && T.all (\character -> initial character || isDigit character) rest
-    Nothing -> False
-  where
-    initial character = character == '_' || isAsciiLower character || isAsciiUpper character
+-- | Lowering allocates numbered temporaries and fails only on a binding name
+-- the caller cannot resolve.
+type Lowering = State.StateT Word (Either Text)
 
-variable :: Text -> FishExpr TStr
-variable = ExprQuotedVariable . VarScalar . compilerIdentifier
+-- Operation temporaries are ordinary @set@ commands, so the statistics keep
+-- counting them as statements and not as owned bindings.
+declare :: Identifier -> FishExpr TStr -> FishStatement
+declare name value = builtin "set" [literalArg "--local", nameArg name, arg value]
 
-builtin :: Text -> [ExprOrRedirect] -> FishCommand Atomic TStatus
-builtin name = Decorated DecBuiltin . Command (compilerCommandName name)
-
-declare :: Text -> FishExpr TStr -> FishStatement
-declare name value = Stmt (builtin "set" [ExprVal (ExprLiteral "--local"), ExprVal (ExprLiteral name), ExprVal value])
-
-assign :: Text -> FishExpr TStr -> FishStatement
-assign name value = Stmt (builtin "set" [ExprVal (ExprLiteral name), ExprVal value])
-
-equal :: FishExpr TStr -> FishExpr TStr -> FishCommand Atomic TStatus
-equal left right = builtin "test" [ExprVal left, ExprVal (ExprLiteral "="), ExprVal right]
-
-notEqual :: FishExpr TStr -> FishExpr TStr -> FishCommand Atomic TStatus
-notEqual left right = builtin "test" [ExprVal left, ExprVal (ExprLiteral "!="), ExprVal right]
-
-conditional :: FishCommand grammar TStatus -> [FishStatement] -> [FishStatement] -> FishStatement
-conditional command yes no =
-  let pipeline = MkFishJobPipeline False [] (Stmt command) []
-      jobs = MkFishJobList (MkFishJobConjunction Nothing pipeline [] NE.:| [])
-      body = fromMaybe (Stmt (builtin "true" []) NE.:| []) (NE.nonEmpty yes)
-   in Stmt (If jobs body no [])
+store :: Identifier -> FishExpr TStr -> FishStatement
+store name value = builtin "set" [nameArg name, arg value]
 
 wrapInteger :: Integer -> Integer
 wrapInteger = Integer.wrap

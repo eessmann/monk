@@ -5,6 +5,11 @@ module Language.Fish.DSL.Executable
   ( CommandName,
     commandName,
     commandNameText,
+    OwnedName,
+    ownedName,
+    ownedIdentifier,
+    ownedCommand,
+    extendOwned,
     Executable,
     literalExecutable,
     variableExecutable,
@@ -13,7 +18,7 @@ module Language.Fish.DSL.Executable
 where
 
 import Data.Text qualified as T
-import Language.Fish.DSL.Name (Identifier)
+import Language.Fish.DSL.Name (Identifier, identifier, identifierText)
 
 newtype CommandName = CommandName Text
   deriving stock (Show, Eq, Ord)
@@ -32,6 +37,26 @@ commandNameText (CommandName value) = value
 
 instance IsString CommandName where
   fromString value = either error id (commandName (toText value))
+
+-- | A name in a compiler-owned namespace: an identifier that contains an
+-- underscore. No Fish control word does, so the name is a variable and a
+-- command name alike, and stays both under any extension.
+newtype OwnedName = OwnedName Identifier
+  deriving stock (Show, Eq, Ord)
+
+ownedName :: Text -> Either Text OwnedName
+ownedName value = do
+  name <- identifier value
+  if T.any (== '_') value then Right (OwnedName name) else Left "A compiler-owned name must contain an underscore"
+
+ownedIdentifier :: OwnedName -> Identifier
+ownedIdentifier (OwnedName name) = name
+
+ownedCommand :: OwnedName -> CommandName
+ownedCommand (OwnedName name) = CommandName (identifierText name)
+
+extendOwned :: OwnedName -> Identifier -> OwnedName
+extendOwned (OwnedName name) suffix = OwnedName (name <> suffix)
 
 data Executable
   = LiteralExecutable CommandName

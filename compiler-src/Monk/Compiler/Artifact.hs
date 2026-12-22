@@ -210,17 +210,19 @@ materializeFramedArtifact separate normalized root statements frame
     profileSupportsFishFeature (targetProfile cfg) Fish46,
     Just (body, commands, writesOutput) <- Native.nativeStatements root frame statements =
       let effects = foldMap Effects.statementEffects statements
-          bindings = S.delete "#" (Effects.effectReads effects <> Effects.effectWrites effects)
           operations = S.fromList ([NativeExec | not (S.null commands)] <> [NativeWrite | writesOutput])
-          script = MkScript (if S.null operations then standaloneBindingGuards bindings <> body else standaloneGuards frame bindings (NativeRuntime.nativeRuntimeSetup cfg frame operations <> [NativeRuntime.nativeWriterDefinition frame | writesOutput] <> body))
+          script bindings = MkScript (if S.null operations then standaloneBindingGuards bindings <> body else standaloneGuards frame bindings (NativeRuntime.nativeRuntimeSetup cfg frame operations <> [NativeRuntime.nativeWriterDefinition frame | writesOutput] <> body))
           requirement program reason = MkRuntimeRequirement program (MkRequirementUse reason Nothing :| [])
           requirements = nativeRuntimeRequirement NativeLaunch "Preserve streams before Fish startup" : requirement (RequiresFishFeature Fish46) "Structural Fish execution profile" : [requirement (RequiresCommand name) "Explicit external command dispatch" | name <- S.toAscList commands] <> [nativeRuntimeRequirement NativeExec "Source-located external exec failures" | not (S.null commands)] <> [nativeRuntimeRequirement NativeWrite "Bash output errno and signal semantics" | writesOutput]
-       in pure (draftArtifact normalized frame script mempty [] requirements)
+       in do
+            bindings <- parseBindings (S.delete "#" (Effects.effectReads effects <> Effects.effectWrites effects))
+            pure (draftArtifact normalized frame (script bindings) mempty [] requirements)
   | otherwise = do
       let identityTag = show (cfg, statements)
           effects = foldMap Effects.statementEffects statements
-          bindings = S.delete "#" (Effects.effectReads effects <> Effects.effectWrites effects <> M.keysSet (callerVariables (callerContract cfg)))
-          initial = MkMaterialization root frame 0 mempty Helpers.empty cfg identityTag False False Nothing [] bindings (separate && not (Effects.effectSession effects)) mempty [] (Effects.effectMayEnableErrexit effects) (Effects.effectSession effects) 0 0 (Effects.effectTraps effects) False False
+      bindings <- parseBindings (S.delete "#" (Effects.effectReads effects <> Effects.effectWrites effects <> M.keysSet (callerVariables (callerContract cfg))))
+      arrays <- parseBindings (Effects.effectArrays effects)
+      let initial = MkMaterialization root frame 0 mempty Helpers.empty cfg identityTag False False Nothing [] bindings (separate && not (Effects.effectSession effects)) mempty [] (Effects.effectMayEnableErrexit effects) (Effects.effectSession effects) 0 0 (Effects.effectTraps effects) False False
       when (not (S.null (Effects.effectArrays effects)) && entryMode cfg == Sourceable) (Left (planDiagnostic "array-entry" "Owned arrays currently require standalone execution; caller contracts describe scalar bindings" :| []))
       when (Effects.effectTraps effects && Effects.effectDirectory effects) (Left (planDiagnostic "directory-trap-signal" "Directory operations combined with EXIT/ERR traps require shared stdio error-state ownership across signal callbacks" :| []))
       when (Effects.effectSession effects && entryMode cfg == Sourceable) (Left (planDiagnostic "session-entry" "Session effects require standalone execution" :| []))
@@ -271,8 +273,8 @@ materializeFramedArtifact separate normalized root statements frame
           programBody = initialization <> [statement | Effects.effectTraps effects, statement <- Traps.initialize frame] <> helpers <> (if S.member NativeDirectory nativeOperations then Directory.directorySetup cfg frame else []) <> body <> [if Effects.effectTraps effects then Traps.exitWithStatus frame status else builtin "exit" [arg status]]
           complete =
             if entryMode cfg == Sourceable
-              then [asCommand (sourceableEntry cfg nativeOperations frame identityTag (scalarVar "status") (helperName frame EntryHelper) moduleFunctions helpers body)]
-              else standaloneGuards frame (bindings S.\\ Effects.effectArrays effects) (standaloneArrayGuards (Effects.effectArrays effects) <> [statement | Effects.effectSession effects, statement <- sessionEnvironmentGuards] <> runtimeSetup <> if Effects.effectSession effects then Session.launchSession frame programBody else programBody)
+              then [asCommand (sourceableEntry cfg bindings nativeOperations frame identityTag (scalarVar "status") (helperFunction frame EntryHelper) moduleFunctions helpers body)]
+              else standaloneGuards frame (bindings S.\\ arrays) (standaloneArrayGuards arrays <> [statement | Effects.effectSession effects, statement <- sessionEnvironmentGuards] <> runtimeSetup <> if Effects.effectSession effects then Session.launchSession frame programBody else programBody)
           requirements = [MkRuntimeRequirement program uses | (program, uses) <- M.toAscList (materialRequirements final)]
       pure (draftArtifact normalized frame (MkScript complete) modules (materialDiagnostics final) requirements)
   where

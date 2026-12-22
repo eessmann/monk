@@ -23,6 +23,12 @@ unitRefactorTests =
             ("forbidden materializer import: " <> path)
             []
             (filter (\name -> any (`underModule` name) ["Language.Fish.Pretty", "ShellCheck.AST"]) imports),
+      H.testCase "only the construction kit defines compiler-owned statement helpers" $ do
+        files <- collectHsFiles "compiler-src/Language/Fish/Translator"
+        H.assertBool "missing construction kit" (constructionKit `elem` files)
+        forM_ (filter (/= constructionKit) files) $ \path -> do
+          contents <- source path
+          H.assertEqual ("local construction helper: " <> path) [] (filter (`elem` constructionHelpers) (topLevelBindings contents)),
       H.testCase "renderer consumes the canonical structural DSL directly" $ do
         files <- collectHsFiles "compiler-src/Language/Fish/Pretty"
         H.assertBool "missing renderer modules" (not (null files))
@@ -62,6 +68,23 @@ unitRefactorTests =
         H.assertBool "CLI bypassed publication" ("publishOutputBundle" `T.isInfixOf` contents)
         H.assertBool "legacy source rewrite path returned" (not ("inlineSourceGraph" `T.isInfixOf` contents))
     ]
+
+constructionKit :: FilePath
+constructionKit = "compiler-src/Language/Fish/Translator/Statement.hs"
+
+-- | The kit's own names, and the aliases under which copies used to live.
+constructionHelpers :: [Text]
+constructionHelpers = ["builtin", "builtinCommand", "set", "setList", "setSlot", "setValue", "variable", "bodyNE", "nonempty", "conditional", "choose"]
+
+-- | Names with a top-level signature or equation: the first word of every
+-- unindented line. Signatures may declare several names at once.
+topLevelBindings :: Text -> [Text]
+topLevelBindings contents = concatMap names (T.lines contents)
+  where
+    names line
+      | T.null line || T.isPrefixOf " " line = []
+      | (declared, signature) <- T.breakOn " ::" line, not (T.null signature) = map T.strip (T.splitOn "," declared)
+      | otherwise = take 1 (T.words line)
 
 source :: FilePath -> IO Text
 source path = decodeUtf8 <$> readFileBS path

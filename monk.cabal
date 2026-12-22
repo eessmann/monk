@@ -224,7 +224,6 @@ library monk-compiler
                      , Language.Fish.Translator.Emission
                      , Language.Fish.Translator.Frame
                      , Language.Fish.Translator.HelperRegistry
-                     , Language.Fish.Translator.Identifier
                      , Language.Fish.Translator.Invocation
                      , Language.Fish.Translator.Materialize
                      , Language.Fish.Translator.Native

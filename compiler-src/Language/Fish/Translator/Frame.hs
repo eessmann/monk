@@ -14,11 +14,13 @@ module Language.Fish.Translator.Frame
     Frame,
     parseFrame,
     framePrefix,
+    frameName,
     slot,
     slotName,
     slotValue,
     slotElement,
     helperSlot,
+    helperFunction,
     helperName,
     helperCommand,
 
@@ -44,9 +46,9 @@ module Language.Fish.Translator.Frame
 where
 
 import GHC.Show (Show (showsPrec), showParen, showString)
-import Language.Fish.DSL.Executable (commandName)
+import Language.Fish.DSL.Executable (OwnedName, extendOwned, ownedCommand, ownedIdentifier, ownedName)
 import Language.Fish.DSL.Internal
-import Language.Fish.DSL.Name (identifier)
+import Language.Fish.Translator.Statement
 import Monk.Runtime.Abi2 (CliOpcode, abiVersion, cliOpcodeName)
 
 -- | Every compiler-owned runtime name. A slot is a variable or, for the
@@ -95,8 +97,7 @@ data Slot
   | SlotHelper Helper
   deriving stock (Eq, Ord, Show)
 
--- | Compiler-owned functions. Each is also a command name, checked when the
--- frame is parsed.
+-- | Compiler-owned functions.
 data Helper
   = NativeHelper
   | IntegerHelper
@@ -158,85 +159,53 @@ suffix = \case
     EntryHelper -> "entry"
     FinishHelper -> "finish"
 
--- | A parsed reserved prefix. Slot identifiers are the prefix followed by a
--- valid identifier suffix, so they are valid by construction. Helper command
--- names are checked once, at parse time, and kept.
-data Frame = MkFrame
-  { framePrefixIdentifier :: Identifier,
-    frameCommands :: HelperCommands
-  }
-
-instance Eq Frame where
-  left == right = framePrefixIdentifier left == framePrefixIdentifier right
+-- | A parsed reserved prefix. Every slot and temporary extends it with a
+-- valid suffix, so its variable and command names are valid by construction.
+newtype Frame = MkFrame OwnedName
+  deriving stock (Eq)
 
 instance Show Frame where
   showsPrec precedence value = showParen (precedence > 10) (showString "Frame " . showsPrec 11 (framePrefix value))
 
-data HelperCommands = MkHelperCommands
-  { commandNative :: CommandName,
-    commandInteger :: CommandName,
-    commandWriter :: CommandName,
-    commandSessionRequest :: CommandName,
-    commandTrapExit :: CommandName,
-    commandTrapErr :: CommandName,
-    commandEntry :: CommandName,
-    commandFinish :: CommandName
-  }
-
--- | The only way to obtain a frame. The prefix must be a Fish identifier, and
--- every helper role must name an ordinary command.
+-- | The only way to obtain a frame.
 parseFrame :: Text -> Either Text Frame
-parseFrame prefix = do
-  owner <- identifier prefix
-  let command helper = commandName (identifierText (owner <> suffix (SlotHelper helper)))
-  commands <-
-    MkHelperCommands
-      <$> command NativeHelper
-      <*> command IntegerHelper
-      <*> command WriterHelper
-      <*> command SessionRequestHelper
-      <*> command TrapExitHelper
-      <*> command TrapErrHelper
-      <*> command EntryHelper
-      <*> command FinishHelper
-  pure (MkFrame owner commands)
+parseFrame = fmap MkFrame . ownedName
 
 -- | The reserved prefix, for namespace guards, ownership tests and temporaries.
 framePrefix :: Frame -> Text
-framePrefix = identifierText . framePrefixIdentifier
+framePrefix (MkFrame prefix) = identifierText (ownedIdentifier prefix)
+
+-- | A name outside the closed roles: a temporary, or a function generated for
+-- one occurrence. The caller keeps its suffix distinct.
+frameName :: Frame -> Identifier -> OwnedName
+frameName (MkFrame prefix) = extendOwned prefix
 
 slot :: Frame -> Slot -> Identifier
-slot frame role = framePrefixIdentifier frame <> suffix role
+slot frame = ownedIdentifier . frameName frame . suffix
 
 slotName :: Frame -> Slot -> Text
 slotName frame = identifierText . slot frame
 
 -- | A quoted scalar read of a slot.
 slotValue :: Frame -> Slot -> FishExpr TStr
-slotValue frame = ExprQuotedVariable . VarScalar . slot frame
+slotValue frame = scalarVar . slot frame
 
 -- | One quoted element of a list slot.
 slotElement :: Frame -> Slot -> Int -> FishExpr TStr
-slotElement frame role index = ExprQuotedVariable (VarIndex (slot frame role) (IndexSingle (ExprNumLiteral index)))
+slotElement frame = elementVar . slot frame
 
 helperSlot :: Helper -> Slot
 helperSlot = SlotHelper
+
+-- | The function that owns a helper role.
+helperFunction :: Frame -> Helper -> OwnedName
+helperFunction frame = frameName frame . suffix . SlotHelper
 
 helperName :: Frame -> Helper -> Text
 helperName frame = slotName frame . SlotHelper
 
 helperCommand :: Frame -> Helper -> CommandName
-helperCommand frame = \case
-  NativeHelper -> commandNative commands
-  IntegerHelper -> commandInteger commands
-  WriterHelper -> commandWriter commands
-  SessionRequestHelper -> commandSessionRequest commands
-  TrapExitHelper -> commandTrapExit commands
-  TrapErrHelper -> commandTrapErr commands
-  EntryHelper -> commandEntry commands
-  FinishHelper -> commandFinish commands
-  where
-    commands = frameCommands frame
+helperCommand frame = ownedCommand . helperFunction frame
 
 -- | What a plan's effects demand of the frame's state slots.
 data SlotDemand = MkSlotDemand
@@ -307,7 +276,7 @@ data NativeCall = MkNativeCall
   deriving stock (Eq, Show)
 
 protocol :: CliOpcode -> [ExprOrRedirect]
-protocol operation = map (ExprVal . ExprLiteral) ["--abi", show abiVersion, toText (cliOpcodeName operation)]
+protocol operation = map literalArg ["--abi", show abiVersion, toText (cliOpcodeName operation)]
 
 -- | The one spelling of the ABI call form.
 nativeCall :: Frame -> NativeEntry -> CliOpcode -> [ExprOrRedirect] -> FishStatement

@@ -15,8 +15,12 @@ module Language.Fish.Translator.Context
     planDiagnostic,
     choosePrefix,
     fresh,
+    freshOwned,
     runtimeSlot,
     bindingName,
+    bindingSlot,
+    parseBindings,
+    checkedCommand,
     registerHelpers,
     needProgram,
     mergeRequirement,
@@ -38,18 +42,18 @@ where
 import Control.Monad.State.Strict (gets)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
-import Data.Text qualified as T
 import Language.Bash.Arithmetic.Plan (ArithmeticExpr)
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Fish.DSL.Argument
+import Language.Fish.DSL.Executable (OwnedName, commandName, ownedCommand, ownedIdentifier)
 import Language.Fish.DSL.Internal
+import Language.Fish.DSL.Name (encodedIdentifier, identifier, numberedIdentifier)
 import Language.Fish.Translator.ArithmeticPlan qualified as Arithmetic
 import Language.Fish.Translator.Binding qualified as Binding
 import Language.Fish.Translator.Boundary (helperNames)
 import Language.Fish.Translator.Frame
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
-import Language.Fish.Translator.Identifier (compilerIdentifier)
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
 import Language.Fish.Translator.Session qualified as Session
 import Language.Fish.Translator.Session.Request qualified as Request
@@ -57,7 +61,6 @@ import Language.Fish.Translator.Statement
 import Language.Fish.Translator.Traps qualified as Traps
 import Monk.Runtime.Abi2 (CliOpcode (CliExecSite))
 import Monk.Translation.Types
-import Numeric (showHex)
 import Prelude hiding (exitFailure, gets, isPrefixOf)
 
 -- | One stack entry owns every operation needed by a loop exit.
@@ -75,7 +78,7 @@ type role Materialization nominal
 data Materialization scope = MkMaterialization
   { materialRoot :: Control.Root scope,
     materialFrame :: Frame,
-    materialNext :: Int,
+    materialNext :: Word,
     materialRequirements :: M.Map RuntimeProgram (NonEmpty RequirementUse),
     materialHelpers :: Helpers.Registry,
     materialConfig :: TranslateConfig,
@@ -84,7 +87,7 @@ data Materialization scope = MkMaterialization
     materialAssignment :: Bool,
     materialRange :: Maybe SourceRange,
     materialDiagnostics :: [Diagnostic],
-    materialBindings :: S.Set Text,
+    materialBindings :: S.Set Identifier,
     materialSeparate :: Bool,
     materialModules :: M.Map FilePath FishStatement,
     materialLoops :: [LoopFrame scope],
@@ -128,7 +131,7 @@ diagnosticOriginExpression = do
 loadModule :: Bool -> Identifier -> FilePath -> [FishStatement]
 loadModule sourceable root path =
   [ builtin "source" [arg (ExprStringConcat (scalarVar root) (ExprLiteral ("/" <> toText path)))],
-    ifStatements [testEquals (scalarVar "status") "0"] [] [if sourceable then Stmt (ReturnScalar (ExprLiteral "125")) else builtin "exit" [arg (ExprLiteral "125")]]
+    ifStatements [testEquals (scalarVar "status") "0"] [] [if sourceable then Stmt (ReturnScalar (ExprLiteral "125")) else builtin "exit" [literalArg "125"]]
   ]
 
 planDiagnostic :: Text -> Text -> Diagnostic
@@ -141,19 +144,44 @@ choosePrefix names index =
   where
     isPrefixOf prefix value = take (length (toString prefix)) (toString value) == toString prefix
 
-fresh :: Text -> Materialize scope Identifier
-fresh role = do
-  prefix <- gets (framePrefix . materialFrame)
+-- | A fresh temporary, distinct from every slot and other temporary.
+fresh :: Identifier -> Materialize scope Identifier
+fresh = fmap ownedIdentifier . freshOwned
+
+-- | A fresh name that is also called as a function or extended further.
+freshOwned :: Identifier -> Materialize scope OwnedName
+freshOwned role = do
+  frame <- gets materialFrame
   index <- gets materialNext
   modify' (\s -> s {materialNext = index + 1})
-  pure (compilerIdentifier (prefix <> role <> "_" <> show index))
+  pure (frameName frame (numberedIdentifier (role <> "_") index))
 
 runtimeSlot :: Slot -> Materialize scope Identifier
 runtimeSlot role = gets ((`slot` role) . materialFrame)
 
+-- | The Fish variable that carries a source binding.
 bindingName :: Text -> Materialize scope Identifier
-bindingName "IFS" = runtimeSlot SlotIfs
-bindingName name = pure (compilerIdentifier name)
+bindingName name = do
+  frame <- gets materialFrame
+  bindingSlot frame <$> parsed (identifier name)
+
+-- | Bash's IFS lives in a compiler slot; every other binding keeps its name.
+bindingSlot :: Frame -> Identifier -> Identifier
+bindingSlot frame name = if name == "IFS" then slot frame SlotIfs else name
+
+-- | Source names enter materialization here. Normalization admits portable
+-- names only, so a rejection reports a plan that did not come from it.
+parseBindings :: S.Set Text -> Either (NonEmpty Diagnostic) (S.Set Identifier)
+parseBindings = either rejectedName (pure . S.fromList) . traverse identifier . S.toList
+
+checkedCommand :: Text -> Materialize scope CommandName
+checkedCommand = parsed . commandName
+
+parsed :: Either Text value -> Materialize scope value
+parsed = lift . either rejectedName pure
+
+rejectedName :: Text -> Either (NonEmpty Diagnostic) value
+rejectedName message = Left (planDiagnostic "source-name" message :| [])
 
 registerHelpers :: [FishStatement] -> Materialize scope ()
 registerHelpers statements = do
@@ -239,11 +267,13 @@ arithmeticMaterialization :: ArithmeticExpr -> M.Map Text P.Storage -> Materiali
 arithmeticMaterialization expression bindings = do
   prefix <- fresh "arithmetic"
   frame <- gets materialFrame
-  let actualName name = if name == "IFS" then slot frame SlotIfs else compilerIdentifier name
-      getter "#" = ExprQuotedCommandSubst (builtin "count" [arg (ExprVariable (VarAll "argv"))] :| [])
-      getter name = scalarVar (actualName name)
-      setter name = Binding.writeBinding (Binding.bindingRuntime (framePrefix frame) (identifierText (actualName name))) (M.findWithDefault P.Global name bindings)
-  result <- either (\message -> lift (Left (planDiagnostic "arithmetic-materialization" message :| []))) pure (Arithmetic.materializeArithmetic frame (identifierText prefix) getter setter expression)
+  let actualName = fmap (bindingSlot frame) . identifier
+      getter "#" = pure (countOf "argv")
+      getter name = scalarVar <$> actualName name
+      setter name value = do
+        actual <- actualName name
+        pure (Binding.writeBinding (Binding.bindingRuntime frame actual) (M.findWithDefault P.Global name bindings) value)
+  result <- either (\message -> lift (Left (planDiagnostic "arithmetic-materialization" message :| []))) pure (Arithmetic.materializeArithmetic frame prefix getter setter expression)
   unless (null (Arithmetic.arithmeticRequirements result)) (needNative NativeInteger "Bash signed-64-bit integer primitives")
   existing <- gets (Helpers.names . materialHelpers)
   let additions = [helper | helper <- Arithmetic.arithmeticHelpers result, all (`notElem` existing) (helperNames [helper])]
@@ -251,39 +281,43 @@ arithmeticMaterialization expression bindings = do
   traverse_ mergeRequirement (Arithmetic.arithmeticRequirements result)
   pure result
 
-externalHelper :: Text -> Materialize scope Text
+externalHelper :: Text -> Materialize scope CommandName
 externalHelper executable = do
   needProgram (RequiresFishFeature FunctionScopeSharing) "Owned external environment projection"
   supervised <- gets materialSession
   unless supervised (needNative NativeExec "Source-located external exec failures")
   frame <- gets materialFrame
   -- One helper per executable; its hexadecimal name is not a closed slot role.
-  let helper = compilerIdentifier (framePrefix frame <> "external_" <> T.intercalate "_" [toText (showHex (ord character) "") | character <- toString executable])
+  let owned = frameName frame (encodedIdentifier "external_" executable)
+      helper = ownedIdentifier owned
   existing <- gets (Helpers.names . materialHelpers)
   unless (identifierText helper `elem` existing) $ do
     temporary <- fresh "environment"
     names <- gets materialBindings
-    bindings <- traverse (fmap (Binding.bindingRuntime (framePrefix frame) . identifierText) . bindingName) (S.toAscList (S.delete "IFS" names))
-    let origin = ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 1)))
-        line = ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 2)))
-        arguments = ExprVariable (VarIndex "argv" (IndexRange (Just (ExprNumLiteral 3)) Nothing))
+    let origin = elementVar "argv" 1
+        line = elementVar "argv" 2
+        arguments = elementsFrom "argv" 3
         invocation =
           if supervised
             then Session.request frame (Request.Run (Request.singleBody (Request.ExternalSiteStage (Request.Site origin line) (ExprLiteral executable) [SomeArgument (ListArgument arguments)])))
             else nativeCall frame ThroughPath CliExecSite (map arg [origin, line, ExprLiteral executable] <> [arg arguments])
-        body = Binding.environmentShadows (identifierText temporary) bindings <> [invocation]
+        body = environmentShadows frame temporary names <> [invocation]
         definition = Stmt (Function (MkFishFunction (identifierText helper) [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE body)))
     registerHelpers [definition]
-  pure (identifierText helper)
+  pure (ownedCommand owned)
 
-arrayWrite :: P.Storage -> Text -> Text -> [ExprOrRedirect] -> [FishStatement]
+-- | Project every represented source binding into an external environment.
+environmentShadows :: Frame -> Identifier -> S.Set Identifier -> [FishStatement]
+environmentShadows frame temporary names = Binding.environmentShadows temporary (map (Binding.bindingRuntime frame) (S.toAscList (S.delete "IFS" names)))
+
+arrayWrite :: P.Storage -> Identifier -> Text -> [ExprOrRedirect] -> [FishStatement]
 arrayWrite storage name target values =
-  let write flags = builtin "set" (map (arg . ExprLiteral) (flags <> ["--unexport", "--unpath", target]) <> values)
+  let write flags = builtin "set" (map literalArg (flags <> ["--unexport", "--unpath", target]) <> values)
    in case storage of
         P.Global -> [write ["--global"]]
         P.CallerGlobal _ -> [write ["--global"]]
         P.Local -> [write []]
-        _ -> [ifStatements [builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral name)]] [write []] [write ["--global"]]]
+        _ -> [ifStatements [queryVariable [] name] [write []] [write ["--global"]]]
 
 -- Complete request templates are applied only after their owned operands.
 newtype SessionEmitter = SessionEmitter {emitSessionRequest :: forall operation. Request.Request operation -> FishStatement}
@@ -293,8 +327,7 @@ projectedSessionRequest = do
   temporary <- fresh "session_environment"
   frame <- gets materialFrame
   names <- gets materialBindings
-  bindings <- traverse (fmap (Binding.bindingRuntime (framePrefix frame) . identifierText) . bindingName) (S.toAscList (S.delete "IFS" names))
-  pure (SessionEmitter (\request -> Stmt (Begin (bodyNE (Binding.environmentShadows (identifierText temporary) bindings <> [Session.request frame request])) [])))
+  pure (SessionEmitter (\request -> Stmt (Begin (bodyNE (environmentShadows frame temporary names <> [Session.request frame request])) [])))
 
 -- Typed diagnostic locations preserve callback-time origin and line arithmetic.
 diagnosticSite :: Materialize scope Request.Site
@@ -304,5 +337,5 @@ diagnosticSite = do
   (origin, line) <- diagnosticOrigin
   range <- gets materialRange
   let offset = maybe 0 (subtract 1 . srcLine . rangeStart) range
-      callbackLine = if offset == 0 then slotValue frame SlotCallbackLine else ExprQuotedCommandSubst (builtin "math" (map arg [slotValue frame SlotCallbackLine, ExprLiteral "+", ExprLiteral (show offset)]) :| [])
+      callbackLine = if offset == 0 then slotValue frame SlotCallbackLine else quotedCapture (builtin "math" (map arg [slotValue frame SlotCallbackLine, ExprLiteral "+", ExprLiteral (show offset)]))
   pure (if callback then Request.Site (slotValue frame SlotCallbackOrigin) callbackLine else Request.Site (ExprLiteral origin) (ExprLiteral line))

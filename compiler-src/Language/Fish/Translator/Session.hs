@@ -16,15 +16,15 @@ import Data.Bits (testBit)
 import Language.Fish.DSL.Argument (argumentExpression)
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Frame
-import Language.Fish.Translator.Identifier (compilerCommandName)
 import Language.Fish.Translator.Session.Request qualified as Request
+import Language.Fish.Translator.Statement
 import Monk.Runtime.Abi2 (CliOpcode (CliDescriptorState, CliSessionClient, CliSessionPrepare, CliSessionRun))
 
 requestHelperName :: Frame -> Text
 requestHelperName frame = helperName frame SessionRequestHelper
 
 request :: Frame -> Request.Request operation -> FishStatement
-request frame operation = Stmt (Command (helperCommand frame SessionRequestHelper) (map argumentExpression (toList (Request.requestArguments operation))))
+request frame operation = callFunction (helperCommand frame SessionRequestHelper) (map argumentExpression (toList (Request.requestArguments operation)))
 
 endpointPath :: Frame -> FishExpr TStr
 endpointPath frame = slotElement frame SlotSessionEndpoint 1
@@ -34,36 +34,36 @@ endpointLease frame = slotElement frame SlotSessionEndpoint 2
 
 requestDefinition :: Frame -> FishStatement
 requestDefinition frame =
-  Stmt (Function (MkFishFunction (requestHelperName frame) [FuncUnknownFlag "--no-scope-shadowing"] [] (nonempty body)))
+  Stmt (Function (MkFishFunction (requestHelperName frame) [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE body)))
   where
     mask = slotValue frame SlotSessionMask
     packet = slot frame SlotSessionPacket
     packetMember = slotElement frame SlotSessionPacket
     probe = nativeCall frame ThroughHelper CliDescriptorState []
-    input = builtin "printf" [literal "%s\\0", ExprVal (member "argv" 1), ExprVal mask, ExprVal (ExprVariable (VarIndex "argv" (IndexRange (Just (ExprNumLiteral 2)) Nothing)))]
-    client = nativeCall frame ThroughPath CliSessionClient [literal "--reply"]
+    input = builtin "printf" [literalArg "%s\\0", arg (elementVar "argv" 1), arg mask, arg (elementsFrom "argv" 2)]
+    client = nativeCall frame ThroughPath CliSessionClient [literalArg "--reply"]
     pipeline = Stmt (Pipeline (MkFishJobPipeline False [] input [PipeTo [] client]))
-    arm bits = MkCaseItem (ExprLiteral (show bits) :| []) (Stmt (Begin (pipeline :| [choose (builtin "test" [ExprVal (member "pipestatus" (-1)), literal "=", literal "0"]) [] failure]) [DuplicateRedirect (fromIntegral (fd + 3)) (if fd == 0 then ReadFrom else WriteTo) (fromIntegral fd) | fd <- [0 .. 2], testBit bits fd]) :| [])
-    capture = ExprCommandSubst (builtin "string" [literal "split0", RedirectVal (FileRedirect 0 InputFile (variable "MONK_SESSION_REPLY"))] :| [])
+    arm bits = MkCaseItem (ExprLiteral (show bits) :| []) (Stmt (Begin (pipeline :| [ifStatements [testEquals (elementVar "pipestatus" (-1)) "0"] [] failure]) [DuplicateRedirect (fromIntegral (fd + 3)) (if fd == 0 then ReadFrom else WriteTo) (fromIntegral fd) | fd <- [0 .. 2], testBit bits fd]) :| [])
+    capture = ExprCommandSubst (builtin "string" [literalArg "split0", RedirectVal (FileRedirect 0 InputFile (scalarVar "MONK_SESSION_REPLY"))] :| [])
     body =
       [ probe,
-        set [SetLocal] (slot frame SlotSessionMask) (variable "status"),
+        assign [SetLocal] (slot frame SlotSessionMask) (scalarVar "status"),
         Stmt (Switch mask (arm (0 :: Int) :| map arm [1 .. 7]) []),
-        set [SetLocal] "fish_read_limit" (ExprLiteral "0"),
-        Stmt (Decorated DecBuiltin (Set [SetLocal] packet capture)),
-        choose (builtin "test" [ExprVal (ExprQuotedCommandSubst (builtin "count" [ExprVal (ExprVariable (VarAll packet))] :| [])), literal "-ge", literal "2"]) [] failure,
-        choose
-          (builtin "test" [ExprVal (member "argv" 1), literal "=", literal "read"])
-          [Stmt (Decorated DecBuiltin (Set [SetGlobal] (slot frame SlotSessionFields) (ExprVariable (VarIndex packet (IndexRange (Just (ExprNumLiteral 3)) Nothing)))))]
-          [ choose
-              (builtin "test" [ExprVal (member "argv" 1), literal "=", literal "substitution"])
-              [ choose (builtin "test" [ExprVal (ExprQuotedCommandSubst (builtin "count" [ExprVal (ExprVariable (VarAll packet))] :| [])), literal "=", literal "5"]) [] failure,
-                Stmt (Decorated DecBuiltin (Set [SetGlobal] (slot frame SlotSessionEndpoint) (ExprVariable (VarIndex packet (IndexRange (Just (ExprNumLiteral 4)) Nothing)))))
+        assign [SetLocal] "fish_read_limit" (ExprLiteral "0"),
+        assignList [SetLocal] packet capture,
+        ifStatements [builtin "test" [arg (countOf packet), literalArg "-ge", literalArg "2"]] [] failure,
+        ifStatements
+          [testEquals (elementVar "argv" 1) "read"]
+          [assignList [SetGlobal] (slot frame SlotSessionFields) (elementsFrom packet 3)]
+          [ ifStatements
+              [testEquals (elementVar "argv" 1) "substitution"]
+              [ ifStatements [testEquals (countOf packet) "5"] [] failure,
+                assignList [SetGlobal] (slot frame SlotSessionEndpoint) (elementsFrom packet 4)
               ]
-              [choose (builtin "test" [ExprVal (ExprQuotedCommandSubst (builtin "count" [ExprVal (ExprVariable (VarAll packet))] :| [])), literal "=", literal "3"]) [] failure]
+              [ifStatements [testEquals (countOf packet) "3"] [] failure]
           ],
-        choose (builtin "test" [ExprVal (packetMember 1), literal "=", literal "ok"]) [] failure,
-        choose (builtin "contains" [literal "--", ExprVal (member "argv" 1), literal "spawn", literal "substitution"]) [set [SetGlobal] (slot frame SlotLastPid) (packetMember 3)] [],
+        ifStatements [testEquals (packetMember 1) "ok"] [] failure,
+        ifStatements [builtin "contains" [literalArg "--", arg (elementVar "argv" 1), literalArg "spawn", literalArg "substitution"]] [assign [SetGlobal] (slot frame SlotLastPid) (packetMember 3)] [],
         Stmt (ReturnScalar (packetMember 2))
       ]
 
@@ -71,40 +71,19 @@ requestDefinition frame =
 -- The first evaluator argument pins the already validated executable capability.
 launchSession :: Frame -> [FishStatement] -> [FishStatement]
 launchSession frame body =
-  [ set [SetLocal] "fish_read_limit" (ExprLiteral "0"),
-    Stmt (Decorated DecBuiltin (Set [SetLocal] capsule captured)),
-    choose (builtin "test" [ExprVal (ExprQuotedCommandSubst (builtin "count" [ExprVal (ExprVariable (VarAll capsule))] :| [])), literal "=", literal "4"]) [] failure,
-    choose (builtin "test" [ExprVal (capsuleMember 1), literal "=", literal "ok"]) [] failure,
-    nativeCall frame ThroughExec CliSessionRun ([literal "--capsule"] <> [ExprVal (capsuleMember 3), ExprVal (capsuleMember 4), ExprVal (slotValue frame SlotNativePath), ExprVal (ExprVariable (VarAll "argv"))])
+  [ assign [SetLocal] "fish_read_limit" (ExprLiteral "0"),
+    assignList [SetLocal] capsule captured,
+    ifStatements [testEquals (countOf capsule) "4"] [] failure,
+    ifStatements [testEquals (capsuleMember 1) "ok"] [] failure,
+    nativeCall frame ThroughExec CliSessionRun ([literalArg "--capsule"] <> [arg (capsuleMember 3), arg (capsuleMember 4), arg (slotValue frame SlotNativePath), arg (listVar "argv")])
   ]
   where
     capsule = slot frame SlotSessionCapsule
     capsuleMember = slotElement frame SlotSessionCapsule
-    evaluator = MkScript ([set [SetGlobal] (slot frame SlotNativePath) (member "argv" 1), Stmt (Decorated DecBuiltin (Set [] "argv" (ExprVariable (VarIndex "argv" (IndexRange (Just (ExprNumLiteral 2)) Nothing)))))] <> body)
-    writer = builtin "printf" [literal "%s\\0", ExprVal (ExprEmbeddedScript evaluator)]
+    evaluator = MkScript ([assign [SetGlobal] (slot frame SlotNativePath) (elementVar "argv" 1), assignList [] "argv" (elementsFrom "argv" 2)] <> body)
+    writer = builtin "printf" [literalArg "%s\\0", arg (ExprEmbeddedScript evaluator)]
     prepare = nativeCall frame ThroughPath CliSessionPrepare []
-    captured = ExprCommandSubst (Stmt (Pipeline (MkFishJobPipeline False [] writer [PipeTo [] prepare, PipeTo [] (builtin "string" [literal "split0"])])) :| [])
+    captured = ExprCommandSubst (Stmt (Pipeline (MkFishJobPipeline False [] writer [PipeTo [] prepare, PipeTo [] (builtin "string" [literalArg "split0"])])) :| [])
 
 failure :: [FishStatement]
-failure = [builtin "printf" [literal "%s\n", literal "monk.runtime: session control failed", RedirectVal (DuplicateRedirect 1 WriteTo 2)], builtin "exit" [literal "125"]]
-
-literal :: Text -> ExprOrRedirect
-literal = ExprVal . ExprLiteral
-
-variable :: Identifier -> FishExpr TStr
-variable = ExprQuotedVariable . VarScalar
-
-member :: Identifier -> Int -> FishExpr TStr
-member name index = ExprQuotedVariable (VarIndex name (IndexSingle (ExprNumLiteral index)))
-
-builtin :: Text -> [ExprOrRedirect] -> FishStatement
-builtin name = Stmt . Decorated DecBuiltin . Command (compilerCommandName name)
-
-set :: [SetFlag] -> Identifier -> FishExpr TStr -> FishStatement
-set flags name value = Stmt (Decorated DecBuiltin (Set flags name (ExprListLiteral [value])))
-
-nonempty :: [FishStatement] -> NonEmpty FishStatement
-nonempty = fromMaybe (builtin "true" [] :| []) . nonEmpty
-
-choose :: FishStatement -> [FishStatement] -> [FishStatement] -> FishStatement
-choose predicate yes no = Stmt (If (MkFishJobList (MkFishJobConjunction Nothing (MkFishJobPipeline False [] predicate []) [] :| [])) (nonempty yes) no [])
+failure = [builtin "printf" [literalArg "%s\n", literalArg "monk.runtime: session control failed", RedirectVal (DuplicateRedirect 1 WriteTo 2)], builtin "exit" [literalArg "125"]]

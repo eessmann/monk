@@ -10,16 +10,17 @@ module Language.Fish.Translator.Native
   )
 where
 
-import Data.List.NonEmpty qualified as NE
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Effects qualified as Effects
+import Language.Fish.DSL.Executable (commandName)
 import Language.Fish.DSL.Internal
+import Language.Fish.DSL.Name (identifier)
 import Language.Fish.Translator.Frame (Frame, NativeEntry (ThroughPath), Slot (SlotNativePath, SlotStatus), nativeCall, slot)
-import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
+import Language.Fish.Translator.Statement
 import Monk.Runtime.Abi2 (CliOpcode (CliExecSite))
 import Prelude hiding (Word)
 
@@ -117,22 +118,23 @@ lowerStatement root (P.Statement range node) = case node of
   P.DeclarationCommand [P.DeclareExport storage name (Just value)] -> do
     ordinaryStorage storage
     guard (name /= "IFS")
+    target <- binding name
     expression <- scalar value
     putStatus ZeroStatus
-    pure [setValue [SetGlobal, SetExport, SetUnpath] name expression]
+    pure [assign [SetGlobal, SetExport, SetUnpath] target expression]
   P.SetArguments target values -> do
     Control.consumeSetArguments root target `seq` pure ()
     wholeProgramOnly
     arguments <- concat <$> traverse word values
     putStatus ZeroStatus
-    pure [builtin "set" ([literal "argv"] <> arguments)]
+    pure [builtin "set" ([literalArg "argv"] <> arguments)]
   P.Invoke (P.Builtin "echo") values -> do
     literals <- lift (traverse literalWord values)
     (newline, output) <- lift (nativeEcho literals)
     putStatus FishStatus
     frame <- gets nativeFrame
     modify' (\nativeState -> nativeState {nativeUsesWriter = True})
-    pure [NativeRuntime.nativeWriterInvocation frame range "echo-bytes" [literal (T.intercalate " " output <> if newline then "\n" else "")]]
+    pure [NativeRuntime.nativeWriterInvocation frame range "echo-bytes" [literalArg (T.intercalate " " output <> if newline then "\n" else "")]]
   P.Invoke (P.Builtin "printf") values -> do
     arguments <- concat <$> traverse word values
     frame <- gets nativeFrame
@@ -146,14 +148,12 @@ lowerStatement root (P.Statement range node) = case node of
     putStatus FishStatus
     frame <- gets nativeFrame
     let preparation = case target of P.Function _ -> settle incoming; _ -> []
-    pure
-      ( preparation
-          <> [ case target of
-                 P.Builtin name -> builtin (if name == ":" then "true" else name) arguments
-                 P.External name -> externalSite frame range name arguments
-                 P.Function name -> Stmt (Command (compilerCommandName name) arguments)
-             ]
-      )
+    invocation <- case target of
+      P.Builtin ":" -> pure (builtin "true" arguments)
+      P.Builtin name -> (`builtin` arguments) <$> command name
+      P.External name -> pure (externalSite frame range name arguments)
+      P.Function name -> (`callFunction` arguments) <$> command name
+    pure (preparation <> [invocation])
   P.Pipeline children -> do
     wholeProgramOnly
     stages <- traverse stage children
@@ -164,13 +164,13 @@ lowerStatement root (P.Statement range node) = case node of
   P.Or left right -> conjunction root JCOr left right
   P.Negate value -> do
     body <- finish (lowerStatement root value)
-    pure [Stmt (Not (Begin (nonempty body) []))]
+    pure [Stmt (Not (Begin (bodyNE body) []))]
   P.Conditional predicate yes no -> do
     predicateBody <- finish (lowerStatements root predicate)
     yesBody <- finish (lowerStatements root yes)
     putStatus FishStatus
     noBody <- finish (lowerStatements root no)
-    pure [Stmt (If (condition predicateBody) (nonempty yesBody) noBody [])]
+    pure [ifStatements predicateBody yesBody noBody]
   P.DefineFunction name body -> do
     wholeProgramOnly
     putStatus FishStatus
@@ -178,7 +178,7 @@ lowerStatement root (P.Statement range node) = case node of
     putStatus ZeroStatus
     frame <- gets nativeFrame
     usesExec <- gets nativeUsesExec
-    pure [Stmt (Function (MkFishFunction name [FuncCaptureVariable (slot frame SlotNativePath) | usesExec] [] (nonempty bodyValue)))]
+    pure [Stmt (Function (MkFishFunction name [FuncCaptureVariable (slot frame SlotNativePath) | usesExec] [] (bodyNE bodyValue)))]
   P.Return target value -> do
     let role = Control.consumeReturn root target
     role `seq` pure ()
@@ -188,7 +188,7 @@ lowerStatement root (P.Statement range node) = case node of
   P.Exit value -> do
     wholeProgramOnly
     expression <- maybe status scalar value
-    pure [builtin "exit" [ExprVal expression]]
+    pure [builtin "exit" [arg expression]]
   _ -> lift Nothing
 
 -- The native pipeline proof has no shell state writes, option changes or
@@ -209,8 +209,9 @@ assignment :: P.Storage -> Text -> P.Scalar -> Native [FishStatement]
 assignment storage name value = do
   ordinaryStorage storage
   guard (name /= "IFS")
+  target <- binding name
   expression <- scalar value
-  pure [setValue [SetGlobal, SetUnpath] name expression]
+  pure [assign [SetGlobal, SetUnpath] target expression]
 
 ordinaryStorage :: P.Storage -> Native ()
 ordinaryStorage P.Global = wholeProgramOnly
@@ -221,52 +222,39 @@ conjunction :: Control.Root scope -> (FishJobPipeline -> FishJobConjCont) -> P.S
 conjunction root connective left right = do
   leftBody <- finish (lowerStatement root left)
   rightBody <- finish (lowerStatement root right)
-  pure [Stmt (JobConj (MkFishJobConjunction Nothing (job leftBody) [connective (job rightBody)]))]
+  pure [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf (asCommand leftBody)) [connective (jobOf (asCommand rightBody))]))]
 
 word :: P.Word -> Native [ExprOrRedirect]
-word (P.OneField value) = (: []) . ExprVal <$> scalar value
-word (P.QuotedArguments (P.Literal "") (P.Literal "") False) = pure [ExprVal (ExprVariable (VarAll "argv"))]
+word (P.OneField value) = (: []) . arg <$> scalar value
+word (P.QuotedArguments (P.Literal "") (P.Literal "") False) = pure [arg (listVar "argv")]
 word _ = lift Nothing
 
 scalar :: P.Scalar -> Native (FishExpr TStr)
 scalar = \case
   P.Literal value -> pure (ExprLiteral value)
-  P.Variable name | name `notElem` ["IFS", "_"] -> pure (variable name)
-  P.Positional index -> pure (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral index))))
-  P.ArgumentCount -> pure (ExprQuotedCommandSubst (builtin "count" [ExprVal (ExprVariable (VarAll "argv"))] :| []))
+  P.Variable name | name `notElem` ["IFS", "_"] -> scalarVar <$> binding name
+  P.Positional index -> pure (elementVar "argv" index)
+  P.ArgumentCount -> pure (countOf "argv")
   P.LastStatus -> status
   P.Concat values -> foldr ExprStringConcat (ExprLiteral "") <$> traverse scalar values
   _ -> lift Nothing
 
 status :: Native (FishExpr TStr)
-status = gets ((\case FishStatus -> variable "status"; ZeroStatus -> ExprLiteral "0"; SourceStatus name -> ExprQuotedVariable (VarScalar name)) . nativeStatus)
+status = gets ((\case FishStatus -> scalarVar "status"; ZeroStatus -> ExprLiteral "0"; SourceStatus name -> scalarVar name) . nativeStatus)
+
+-- Normalization admits portable names; any other name leaves the plan to the
+-- general materializer, which reports it.
+binding :: Text -> Native Identifier
+binding = lift . rightToMaybe . identifier
+
+command :: Text -> Native CommandName
+command = lift . rightToMaybe . commandName
 
 externalSite :: Frame -> Maybe SourceRange -> Text -> [ExprOrRedirect] -> FishStatement
 externalSite frame range name arguments =
   let origin = maybe "<input>" (srcFile . rangeStart) range
       line = maybe "1" (show . srcLine . rangeStart) range
-   in nativeCall frame ThroughPath CliExecSite (map literal [origin, line, name] <> arguments)
-
-variable :: Text -> FishExpr TStr
-variable = ExprQuotedVariable . VarScalar . compilerIdentifier
-
-literal :: Text -> ExprOrRedirect
-literal = ExprVal . ExprLiteral
-
-builtin :: Text -> [ExprOrRedirect] -> FishStatement
-builtin name arguments = Stmt (Decorated DecBuiltin (Command (compilerCommandName name) arguments))
-
-setValue :: [SetFlag] -> Text -> FishExpr TStr -> FishStatement
-setValue flags name value = Stmt (Decorated DecBuiltin (Set flags (compilerIdentifier name) (ExprListLiteral [value])))
-
-nonempty :: [FishStatement] -> NonEmpty FishStatement
-nonempty = fromMaybe (builtin "true" [] :| []) . NE.nonEmpty
-
-job :: [FishStatement] -> FishJobPipeline
-job body = MkFishJobPipeline False [] (case body of [single] -> single; _ -> Stmt (Begin (nonempty body) [])) []
-
-condition :: [FishStatement] -> FishJobList
-condition body = MkFishJobList (MkFishJobConjunction Nothing (job body) [] :| [])
+   in nativeCall frame ThroughPath CliExecSite (map literalArg [origin, line, name] <> arguments)
 
 literalWord :: P.Word -> Maybe Text
 literalWord (P.OneField (P.Literal value)) = Just value
