@@ -47,3 +47,17 @@ Follow the history's short, imperative subjects, such as `Correct translator roa
 ## Architecture Boundaries
 
 Preserve the structural Fish DSL and private renderer boundary. Keep output planning separate from filesystem writes. Consult `docs/design/architecture.md` before changing public APIs or translation passes.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in GitHub Issues on `eessmann/monk`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five triage roles, with `ready-for-agent` labelled `ready-for-implementation` and `ready-for-human` labelled `ready-for-review`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
