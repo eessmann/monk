@@ -254,7 +254,13 @@ assignments, variable references, conditions and bodies. It takes identifiers,
 slots and command names, never raw name text. Source binding and command names
 are parsed when they enter materialization, and temporaries extend the frame's
 owned prefix, so later construction cannot meet an invalid name.
-`Child`, `Session`, `Traps`, `ArithmeticPlan` and `Pattern` implement bounded
+`NativeInvocation` turns a primitive or arithmetic request into a value
+emission. The request's opcode index fixes its native capability, requirement
+reasons and capture transport. An arithmetic evaluation carries the statements
+that follow a failure; the error check and source diagnostic are emitted with
+it. A numeric comparison has no failure path: its operands are proven integers,
+and a failing `$((…))` operand reports its own error before the comparison.
+`Child`, `Session`, `Traps` and `ArithmeticPlan` implement bounded
 operations. Opcode-indexed session and primitive requests retain mandatory
 operands and structural child bodies. All helpers consume structured operands;
 source expression strings are never interpreted. A deterministic registry

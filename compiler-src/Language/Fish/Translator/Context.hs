@@ -31,7 +31,6 @@ module Language.Fish.Translator.Context
     withDescriptorRoot,
     withControlScope,
     unwindDescriptors,
-    arithmeticMaterialization,
     arrayWrite,
     externalHelper,
     SessionEmitter (..),
@@ -42,16 +41,13 @@ where
 import Control.Monad.State.Strict (gets)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
-import Language.Bash.Arithmetic.Plan (ArithmeticExpr)
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Executable (OwnedName, commandName, ownedCommand, ownedIdentifier)
 import Language.Fish.DSL.Internal
 import Language.Fish.DSL.Name (encodedIdentifier, identifier, numberedIdentifier)
-import Language.Fish.Translator.ArithmeticPlan qualified as Arithmetic
 import Language.Fish.Translator.Binding qualified as Binding
-import Language.Fish.Translator.Boundary (helperNames)
 import Language.Fish.Translator.Frame
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
@@ -262,24 +258,6 @@ unwindDescriptors remaining = do
   depth <- gets materialDescriptorDepth
   frame <- gets materialFrame
   pure (replicate (max 0 (depth - remaining)) (Session.request frame Request.FdPop))
-
-arithmeticMaterialization :: ArithmeticExpr -> M.Map Text P.Storage -> Materialize scope Arithmetic.ArithmeticMaterialization
-arithmeticMaterialization expression bindings = do
-  prefix <- fresh "arithmetic"
-  frame <- gets materialFrame
-  let actualName = fmap (bindingSlot frame) . identifier
-      getter "#" = pure (countOf "argv")
-      getter name = scalarVar <$> actualName name
-      setter name value = do
-        actual <- actualName name
-        pure (Binding.writeBinding (Binding.bindingRuntime frame actual) (M.findWithDefault P.Global name bindings) value)
-  result <- either (\message -> lift (Left (planDiagnostic "arithmetic-materialization" message :| []))) pure (Arithmetic.materializeArithmetic frame prefix getter setter expression)
-  unless (null (Arithmetic.arithmeticRequirements result)) (needNative NativeInteger "Bash signed-64-bit integer primitives")
-  existing <- gets (Helpers.names . materialHelpers)
-  let additions = [helper | helper <- Arithmetic.arithmeticHelpers result, all (`notElem` existing) (helperNames [helper])]
-  registerHelpers additions
-  traverse_ mergeRequirement (Arithmetic.arithmeticRequirements result)
-  pure result
 
 externalHelper :: Text -> Materialize scope CommandName
 externalHelper executable = do

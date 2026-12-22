@@ -4,8 +4,9 @@ module Unit.PlannedPrimitives
 where
 
 import Data.ByteString qualified as BS
+import Data.Set qualified as S
 import Data.Text qualified as T
-import Monk.Translation (TranslationStatistics (..), renderTranslation, strictConfig, translateBashScript, translationStatistics)
+import Monk.Translation
 import ShellSupport (prepareEnv, shouldRunIntegration)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
@@ -76,8 +77,37 @@ unitPlannedPrimitivesTests =
       rejected "printf variable assignment flag needs an owned mutation" "printf -v x '%s' hi",
       rejected "numeric printf does not interpret unknown scalar data" "printf '%d\\n' \"$value\"",
       rejected "numeric printf rejects noncanonical overflow or bases" "printf '%d\\n' 18446744073709551616",
-      rejected "printf incomplete hex escape rejects" "printf '\\x'"
+      rejected "printf incomplete hex escape rejects" "printf '\\x'",
+      testGroup
+        "word expansions declare their native operation"
+        [ declares "composed quoted, split and pathname parts" NativeExpansion "x=$1; printf '<%s>' \"q\"$x",
+          declares "pathname pattern" NativeGlob "printf '<%s>' *.txt",
+          declares "IFS split field" NativeSplit "x='a b'; printf '<%s>' $x",
+          declares "quoted positional arguments with affixes" NativeArgv "printf '<%s>' \"x$@y\"",
+          declares "quoted array values with affixes" NativeArgv "a=(1 2); printf '<%s>' \"x${a[@]}y\"",
+          declares "platform dependent quoted bytes" NativePlatformBytes "printf '%s' $'\\Uffffffff'",
+          declares "parameter trim" NativePatternParts "x=abc; printf '%s' \"${x#a*}\"",
+          declares "parameter replacement" NativePattern "x=abc; printf '%s' \"${x//b/d}\"",
+          declares "arithmetic expansion" NativeInteger "if test -n \"$1\"; then n=7; else n=9; fi; printf '%s' \"$((n+1))\"",
+          declares "command substitution" NativeChildRun "printf '%s' \"$(printf x)\"",
+          declares "process substitution" NativePipePaths "cat <(printf x)",
+          declares "case pattern" NativePattern "case \"$1\" in a*) printf a ;; esac",
+          declares "conditional pattern" NativePattern "[[ $1 == a* ]]"
+        ]
     ]
+
+-- | A form that needs the native runtime names its operation, together with
+-- the Fish features its transport relies on.
+declares :: String -> NativeOperation -> Text -> TestTree
+declares name operation source = H.testCase name $ do
+  result <- translateBashScript strictConfig "native-requirement.bash" source
+  case result of
+    Left failure -> H.assertFailure ("strict translation failed: " <> show failure)
+    Right translation -> do
+      let programs = map requirementProgram (translationRuntimeRequirements translation)
+          operations = mconcat [required | RequiresNativeRuntime _ _ required <- programs]
+      H.assertBool ("missing operation in " <> show programs) (operation `S.member` operations)
+      H.assertBool ("missing byte transport in " <> show programs) (RequiresFishFeature NulDelimitedCapture `elem` programs)
 
 mixedNativeRegion :: Text
 mixedNativeRegion = "n=0; ((n += 1)); if test \"$n\" = 1; then printf '<%s>' \"$n\"; else printf bad; fi; false || printf ':ok'; printf ':<%s>' \"$?\""

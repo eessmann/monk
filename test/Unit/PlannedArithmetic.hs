@@ -5,7 +5,7 @@ where
 
 import Data.Text qualified as T
 import Data.Text.IO qualified as TIO
-import Monk.Translation (renderTranslation, strictConfig, translateBashScript)
+import Monk.Translation (diagnosticCode, diagnosticCodeText, failureDiagnostics, renderTranslation, strictConfig, translateBashScript)
 import ShellSupport (prepareEnv, shouldRunIntegration)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -56,8 +56,33 @@ unitPlannedArithmeticTests =
       differential "negative exponent at expression end retains the last token" "printf '%s\\n' \"$((2**(1-2)))\"" Nothing,
       differential "multiline arithmetic command reports closing line" "((\n1/0\n)); printf 'after:%s\\n' \"$?\"" Nothing,
       differential "multiline expansion reports enclosing command start line" "printf '%s\\n' \"prefix\n$((1/0))\"" Nothing,
-      differential "updates before arithmetic failure remain visible" "n=7; ((n++,1/0,n=99)); printf 'after:%s:%s\\n' \"$?\" \"$n\"" Nothing
+      differential "updates before arithmetic failure remain visible" "n=7; ((n++,1/0,n=99)); printf 'after:%s:%s\\n' \"$?\" \"$n\"" Nothing,
+      differential "numeric double bracket operand error reports its own diagnostic" "[[ $((1/0)) -eq 1 ]]; printf 'after:%s\\n' \"$?\"" Nothing,
+      differential "numeric single bracket operand error reports its own diagnostic" "[ \"$((1/0))\" -lt 1 ]; printf 'after:%s\\n' \"$?\"" Nothing,
+      differential "numeric test operand error reports its own diagnostic" "n=7; test \"$((n%0))\" -ge 1; printf 'after:%s\\n' \"$?\"" Nothing,
+      differential "numeric condition operand error selects neither branch" "if [[ 1 -eq $((2**(1-2))) ]]; then printf 'yes\\n'; else printf 'no\\n'; fi; printf 'after\\n'" Nothing,
+      differential "numeric condition error keeps updates from the earlier operand" "trap 'printf \"exit:%s:%s\\n\" \"$?\" \"$n\"' EXIT; n=1; [[ $((n++)) -lt $((n/0)) ]]; printf 'after\\n'" Nothing,
+      differential "numeric condition error stays inside its subshell" "n=0; (if [[ $((4/n)) -gt 1 ]]; then printf 'yes\\n'; fi; printf 'child\\n'); printf 'after:%s\\n' \"$?\"" Nothing,
+      differential "numeric condition error in a loop condition stops the script" "n=2; while [[ $((4/n)) -gt 0 ]]; do printf '%s\\n' \"$n\"; ((n--)); done; printf 'after\\n'" Nothing,
+      differential "numeric condition error is not suppressed by an or list" "[[ $((1/0)) -eq 1 ]] || printf 'or\\n'; printf 'after\\n'" Nothing,
+      differential "numeric condition reads an unset local operand as zero" "f() { local x; if [[ $x -eq 0 ]]; then printf 'zero\\n'; fi; }; f" Nothing,
+      differential "numeric condition evaluates runtime signed operands without an error" "set -- a b; false; [[ $? -lt $# ]]; printf '%s\\n' \"$?\"; [ \"$#\" -gt \"$((1-3))\" ]; printf '%s\\n' \"$?\"" Nothing,
+      differential "for header initializer error skips the loop" "for ((i=1/0; i<2; i++)); do printf 'body\\n'; done; printf 'after:%s\\n' \"$?\"" Nothing,
+      differential "for header condition error ends the loop" "n=0; for ((i=0; i<4/n; i++)); do printf 'body\\n'; done; printf 'after:%s:%s\\n' \"$?\" \"$i\"" Nothing,
+      differential "for header update error ends the loop after one body" "n=0; for ((i=0; i<3; i+=1/n)); do printf 'body\\n'; done; printf 'after:%s:%s\\n' \"$?\" \"$i\"" Nothing,
+      rejectedOperand "numeric double bracket rejects a failing expression string" "monk.semantic.arithmetic-comparison" "[[ 1/0 -eq 8 ]]",
+      rejectedOperand "numeric double bracket rejects a value too great for its base" "monk.semantic.arithmetic-comparison" "x=08; [[ $x -eq 8 ]]",
+      rejectedOperand "numeric single bracket rejects a value that is not an integer" "monk.semantic.test-number" "x=abc; [ \"$x\" -lt 1 ]"
     ]
+
+-- | The comparison never evaluates an operand Bash would reject: those operands
+-- have their own failures in Bash, with a @[[: @ or @[: @ prefix.
+rejectedOperand :: String -> Text -> Text -> TestTree
+rejectedOperand name code source = H.testCase name $ do
+  result <- translateBashScript strictConfig "numeric-operand.bash" source
+  case result of
+    Left failure -> H.assertEqual "diagnostic codes" [code] (map (diagnosticCodeText . diagnosticCode) (toList (failureDiagnostics failure)))
+    Right _ -> H.assertFailure "invalid numeric operand was admitted"
 
 exact :: String -> Text -> Text -> TestTree
 exact name source output = differential name source (Just output)

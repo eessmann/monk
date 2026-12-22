@@ -8,6 +8,9 @@ module Language.Fish.Translator.Primitive
   ( Primitive (..),
     ExpansionMode (..),
     IntegerProgram (..),
+    CaptureTransport (..),
+    PrimitiveContract (..),
+    KnownPrimitive (..),
     primitiveFields,
     primitiveOpcode,
     primitiveCommand,
@@ -22,6 +25,7 @@ import Language.Bash.Plan.Operator (PatternTrim (..), Replacement (..))
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Frame (Frame, NativeEntry (ThroughHelper), nativeCall)
+import Language.Fish.Translator.Statement (builtin, literalArg)
 import Monk.Runtime.Abi2
 import Numeric (showHex)
 
@@ -49,6 +53,54 @@ data Primitive (operation :: CliOpcode) where
   UnaryInteger :: UnaryOperator -> FishExpr TStr -> Primitive CliInteger
   BinaryInteger :: BinaryOperator -> FishExpr TStr -> FishExpr TStr -> Primitive CliInteger
   BatchInteger :: IntegerProgram -> Primitive CliInteger
+
+-- | How a consumer reads the fields a request writes.
+data CaptureTransport
+  = -- | NUL-delimited fields, split after a block that runs the request.
+    NulBlock
+  | -- | The same bytes, split in the request's own pipeline.
+    NulPipeline
+  | -- | The three newline-delimited lines of an integer result packet.
+    PacketLines
+
+-- | What the generated Fish needs before it can run a request.
+data PrimitiveContract = MkPrimitiveContract
+  { contractOperation :: NativeOperation,
+    contractReason :: Text,
+    contractTransport :: CaptureTransport,
+    -- | An additional recorded use of the transport's Fish feature.
+    contractTransportReason :: Maybe Text
+  }
+
+-- | The operation index fixes the contract, so it is known while the operands
+-- are still sealed in an emission. A primitive without a contract cannot be
+-- invoked.
+class KnownPrimitive (operation :: CliOpcode) where
+  primitiveContract :: request (Primitive operation) -> PrimitiveContract
+
+instance KnownPrimitive CliSplit where
+  primitiveContract _ = MkPrimitiveContract NativeSplit "Bash IFS field splitting" NulBlock (Just "IFS field transport")
+
+instance KnownPrimitive CliArgv where
+  primitiveContract _ = MkPrimitiveContract NativeArgv "Quoted argument prefix and suffix cardinality" NulBlock (Just "Quoted argument field transport")
+
+instance KnownPrimitive CliBytesPlatform where
+  primitiveContract _ = MkPrimitiveContract NativePlatformBytes "Platform-dependent Bash ANSI quoted bytes" NulBlock Nothing
+
+instance KnownPrimitive CliExpansion where
+  primitiveContract _ = MkPrimitiveContract NativeExpansion "Composed quote-aware splitting and pathname expansion" NulBlock Nothing
+
+instance KnownPrimitive CliPattern where
+  primitiveContract _ = MkPrimitiveContract NativePattern "Bounded byte parameter operation" NulBlock (Just "Parameter byte transport")
+
+instance KnownPrimitive CliPatternParts where
+  primitiveContract _ = MkPrimitiveContract NativePatternParts "Quote-aware byte parameter pattern" NulBlock (Just "Parameter byte transport")
+
+instance KnownPrimitive CliGlob where
+  primitiveContract _ = MkPrimitiveContract NativeGlob "Quote-aware pathname expansion" NulPipeline (Just "Pathname byte transport")
+
+instance KnownPrimitive CliInteger where
+  primitiveContract _ = MkPrimitiveContract NativeInteger "Bash signed-64-bit integer primitives" PacketLines Nothing
 
 primitiveOpcode :: Primitive operation -> CliOpcode
 primitiveOpcode = \case
@@ -99,7 +151,7 @@ primitiveCommand frame request continuations =
     ( MkFishJobPipeline
         False
         []
-        (Stmt (Decorated DecBuiltin (Command "printf" (ExprVal (ExprLiteral "%s\\0") : map argumentExpression (primitiveFields request)))))
+        (builtin "printf" (literalArg "%s\\0" : map argumentExpression (primitiveFields request)))
         (PipeTo [] (nativeCall frame ThroughHelper (primitiveOpcode request) []) : continuations)
     )
 

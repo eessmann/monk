@@ -214,7 +214,6 @@ library monk-compiler
                      , Language.Fish.Pretty.Pattern
                      , Language.Fish.Pretty.Redirect
                      , Language.Fish.Pretty.Statement
-                     , Language.Fish.Translator.ArithmeticDiagnostic
                      , Language.Fish.Translator.ArithmeticPlan
                      , Language.Fish.Translator.Binding
                      , Language.Fish.Translator.Boundary
@@ -227,8 +226,8 @@ library monk-compiler
                      , Language.Fish.Translator.Invocation
                      , Language.Fish.Translator.Materialize
                      , Language.Fish.Translator.Native
+                     , Language.Fish.Translator.NativeInvocation
                      , Language.Fish.Translator.NativeRuntime
-                     , Language.Fish.Translator.Pattern
                      , Language.Fish.Translator.Plan
                      , Language.Fish.Translator.Primitive
                      , Language.Fish.Translator.Region

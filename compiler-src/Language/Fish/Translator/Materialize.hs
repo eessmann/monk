@@ -9,7 +9,6 @@ import Control.Monad.State.Strict (gets)
 import Data.List.NonEmpty qualified as NE
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
-import Language.Bash.Arithmetic.Plan qualified as A
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Effects qualified as Effects
@@ -17,8 +16,6 @@ import Language.Bash.Plan.Operator qualified as Operator
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Executable (ownedCommand, ownedIdentifier)
 import Language.Fish.DSL.Internal
-import Language.Fish.Translator.ArithmeticDiagnostic (arithmeticDiagnostic)
-import Language.Fish.Translator.ArithmeticPlan qualified as Arithmetic
 import Language.Fish.Translator.Binding qualified as Binding
 import Language.Fish.Translator.Boundary
 import Language.Fish.Translator.Child qualified as Child
@@ -29,8 +26,8 @@ import Language.Fish.Translator.Frame
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
 import Language.Fish.Translator.Invocation qualified as Invocation
 import Language.Fish.Translator.Native qualified as Native
+import Language.Fish.Translator.NativeInvocation
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
-import Language.Fish.Translator.Pattern qualified as Pattern
 import Language.Fish.Translator.Region qualified as Region
 import Language.Fish.Translator.Session qualified as Session
 import Language.Fish.Translator.Session.Request qualified as Request
@@ -155,8 +152,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     subjectEmission <- Words.materializeScalar wordMaterializer subject
     saved <- fresh "pattern_subject"
     patternEmission <- Words.materializePatternParts wordMaterializer patternValue
-    when (Pattern.sourceRequiresRuntime patternValue) (needNative NativePattern "Quote-aware conditional byte pattern")
-    frame <- gets materialFrame
+    match <- matchPattern "Quote-aware conditional byte pattern" patternValue
     capture <- captureStatus
     status <- runtimeSlot SlotStatus
     zero <- setSourceStatus (ExprLiteral "0")
@@ -166,7 +162,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       subjectValue <- subjectEmission
       emit [assign [SetLocal] saved subjectValue]
       parts <- patternEmission
-      pure ([Pattern.matchPattern frame (scalarVar saved) parts, capture] <> [ifStatements [testEquals (scalarVar status) "0"] [one] [zero] | inverted] <> guardStatements)
+      pure ([match (scalarVar saved) parts, capture] <> [ifStatements [testEquals (scalarVar status) "0"] [one] [zero] | inverted] <> guardStatements)
   P.NumericCondition operator (P.Literal left) (P.Literal right) -> do
     result <- either (\message -> lift (Left (planDiagnostic "numeric-constant" (decodeUtf8 message) :| []))) pure (Integer.integerValue (encodeUtf8 (Operator.comparisonName operator)) [encodeUtf8 left, encodeUtf8 right])
     status <- setSourceStatus (ExprLiteral (if result == 0 then "1" else "0"))
@@ -177,16 +173,15 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     leftName <- fresh "numeric_left"
     rightEmission <- Words.materializeScalar wordMaterializer right
     rightName <- fresh "numeric_right"
-    let operation = Operator.comparisonArithmetic operator
-    result <- arithmeticMaterialization (A.ArithmeticBinary operation (A.ArithmeticVariable (identifierText leftName)) (A.ArithmeticVariable (identifierText rightName))) mempty
-    status <- setSourceStatus (Arithmetic.arithmeticStatus result)
+    status <- runtimeSlot SlotStatus
+    comparison <- invokeArithmetic (CompareIntegers operator leftName rightName) (\result -> [assign [] status result])
     guardStatements <- errexitGuard suppressed
     pure $ renderEmission $ do
       leftValue <- leftEmission
       emit [assign [SetLocal] leftName leftValue]
       rightValue <- rightEmission
       emit [assign [SetLocal] rightName rightValue]
-      pure (Arithmetic.arithmeticStatements result <> [status] <> guardStatements)
+      comparison $> guardStatements
   P.AssignmentCommand _ values | not (Effects.effectSubstitution (foldMap Effects.statementEffects values)) -> do
     previous <- gets materialAssignment
     modify' (\material -> material {materialAssignment = True})
@@ -466,19 +461,11 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
         let definition = Stmt (Function (MkFishFunction (identifierText name) [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE (body <> [Stmt (ReturnScalar (scalarVar status))]))))
         pure ([definition] <> Traps.install frame kind (Just (identifierText name)) <> [zero])
   P.ArithmeticCommand site expression bindings -> do
-    result <- arithmeticMaterialization expression bindings
-    success <- setSourceStatus (Arithmetic.arithmeticStatus result)
+    status <- runtimeSlot SlotStatus
     failure <- setSourceStatus (ExprLiteral "1")
     guardStatements <- errexitGuard suppressed
-    pure
-      ( Arithmetic.arithmeticStatements result
-          <> [ ifStatements
-                 [testEquals (Arithmetic.arithmeticError result) ""]
-                 [success]
-                 (arithmeticDiagnostic True site result <> [failure])
-             ]
-          <> guardStatements
-      )
+    evaluation <- invokeArithmetic (Evaluate ArithmeticInCommand site expression bindings [failure]) (\result -> [assign [] status result])
+    pure (renderEmission (evaluation $> guardStatements))
   P.Return target value -> do
     root <- gets materialRoot
     Control.consumeReturn root target `seq` lowerExit LeaveBody value
@@ -577,9 +564,8 @@ lowerDirectRedirects suppressed redirects statement = do
   pure (renderEmission (fmap (\body -> [Stmt (Begin (bodyNE body) lowered)]) invocation))
 
 lowerHeader :: Identifier -> P.Statement scope -> Materialize scope (Emission (FishExpr TStr))
-lowerHeader failed (P.Statement _ (P.ArithmeticCommand site expression bindings)) = do
-  result <- arithmeticMaterialization expression bindings
-  pure (emit (Arithmetic.arithmeticStatements result <> [ifStatements [testEquals (Arithmetic.arithmeticError result) ""] [] (arithmeticDiagnostic True site result <> [assign [] failed (ExprLiteral "1")])]) >> pure (Arithmetic.arithmeticValue result))
+lowerHeader failed (P.Statement _ (P.ArithmeticCommand site expression bindings)) =
+  invokeArithmetic (Evaluate ArithmeticInCommand site expression bindings [assign [] failed (ExprLiteral "1")]) (const [])
 lowerHeader _ _ = lift (Left (planDiagnostic "arithmetic-header" "Arithmetic loop header must own an integer operation" :| []))
 
 lowerLoopJump :: Control.LoopTarget scope -> [FishStatement] -> FishStatement -> Materialize scope [FishStatement]
