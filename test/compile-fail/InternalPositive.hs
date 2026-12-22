@@ -3,6 +3,7 @@
 
 module InternalPositive (inspectDense, inspectArtifact, inspectView, quotedExecutable, ownedLoopExit, inspectNative, materializeNormalized, ownedRegion, boundedPrimitive, ownedEntry, integerPrimitive, ownedFunction, standaloneLoop) where
 
+import Control.Monad ((>=>))
 import qualified Data.Functor.Identity as Identity
 import qualified Data.Text as T
 import Language.Bash.Arithmetic.Plan (BinaryOperator (Add))
@@ -17,7 +18,7 @@ import Language.Fish.Translator.Emission (renderEmission)
 import Language.Fish.Translator.Frame (Frame)
 import qualified Language.Fish.Translator.Primitive as Primitive
 import qualified Language.Fish.Translator.Region as Region
-import Monk.Compiler.Artifact (Artifact, ArtifactView, Phase (Admitted, Draft, Normalized), artifactEntry, materializeArtifact, viewScript)
+import Monk.Compiler.Artifact (Artifact, ArtifactView, Phase (Admitted, Draft, Normalized), admitPlan, artifactEntry, materializeArtifact, viewScript)
 import Monk.Compiler.Context (Context)
 import Monk.Runtime.Abi2 (CliOpcode (CliSplit))
 import Monk.Translation.Types (EntryMode (Standalone))
@@ -39,9 +40,9 @@ quotedExecutable = CommandExpr (variableExecutable "command") []
 ownedLoopExit :: Control outer -> ForBody
 ownedLoopExit control = withLoopControl control $ \target loop -> forBody (rootWitness loop) target [Statement Nothing (breakStatement target)]
 
--- A normalized owner can transition into a draft; it cannot bypass admission.
+-- A normalized owner becomes a draft only through the admission preconditions.
 materializeNormalized :: OwnedPlan owner target entry provider Normalized -> Maybe (Artifact owner target entry provider Draft)
-materializeNormalized = either (const Nothing) Just . materializeArtifact False
+materializeNormalized = either (const Nothing) Just . (admitPlan >=> materializeArtifact False)
 
 inspectNative :: Statement scope -> Maybe (Statement scope)
 inspectNative statement = nativeRegionStatement <$> proveNativeRegion statement

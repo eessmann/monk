@@ -242,6 +242,7 @@ library monk-compiler
                      , Monk.Compiler.Context
                      , Monk.Compiler.Index
                      , Monk.Translation.ParseDiagnostics
+  other-modules:       Monk.Compiler.Admission
   build-depends:       monk:monk-foundation
                      , singletons ^>=3.0
                      , ShellCheck ^>=0.11

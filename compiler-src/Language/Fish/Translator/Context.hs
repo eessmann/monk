@@ -6,6 +6,7 @@
 module Language.Fish.Translator.Context
   ( LoopFrame (..),
     Materialization (..),
+    initialMaterialization,
     Materialize,
     diagnosticOrigin,
     diagnosticArguments,
@@ -24,6 +25,7 @@ module Language.Fish.Translator.Context
     registerHelpers,
     needProgram,
     mergeRequirement,
+    needOperation,
     needNative,
     setSourceStatus,
     captureStatus,
@@ -41,6 +43,7 @@ import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
+import Language.Bash.Plan.Effects qualified as Effects
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Executable (OwnedName, commandName, ownedCommand, ownedIdentifier)
 import Language.Fish.DSL.Internal
@@ -93,6 +96,35 @@ data Materialization scope = MkMaterialization
     materialDeferCompletion :: Bool,
     materialCallback :: Bool
   }
+
+-- | State before a root body is lowered. A session keeps source members in
+-- the entry, because its evaluator receives one complete program.
+initialMaterialization :: Control.Root scope -> Frame -> TranslateConfig -> Text -> Effects.Effects -> S.Set Identifier -> Bool -> Materialization scope
+initialMaterialization root frame config identityTag effects bindings separate =
+  MkMaterialization
+    { materialRoot = root,
+      materialFrame = frame,
+      materialNext = 0,
+      materialRequirements = mempty,
+      materialHelpers = Helpers.empty,
+      materialConfig = config,
+      materialIdentity = identityTag,
+      materialSuppressed = False,
+      materialAssignment = False,
+      materialRange = Nothing,
+      materialDiagnostics = [],
+      materialBindings = bindings,
+      materialSeparate = separate && not (Effects.effectSession effects),
+      materialModules = mempty,
+      materialLoops = [],
+      materialErrexitRelevant = Effects.effectMayEnableErrexit effects,
+      materialSession = Effects.effectSession effects,
+      materialDescriptorDepth = 0,
+      materialReturnDepth = 0,
+      materialTraps = Effects.effectTraps effects,
+      materialDeferCompletion = False,
+      materialCallback = False
+    }
 
 type Materialize scope = StateT (Materialization scope) (Either (NonEmpty Diagnostic))
 
@@ -194,9 +226,15 @@ mergeRequirement (MkRuntimeRequirement program uses) = do
   let located use = use {requirementRange = requirementRange use <|> range}
   modify' (\s -> s {materialRequirements = M.insertWith (flip (<>)) program (fmap located uses) (materialRequirements s)})
 
+-- | Record a native operation alone.
+needOperation :: NativeOperation -> Text -> Materialize scope ()
+needOperation operation reason = mergeRequirement (nativeRuntimeRequirement operation reason)
+
+-- | Record a native operation with the Fish features and the helper that calls
+-- from general lowering rely on.
 needNative :: NativeOperation -> Text -> Materialize scope ()
 needNative operation reason = do
-  mergeRequirement (nativeRuntimeRequirement operation reason)
+  needOperation operation reason
   needProgram (RequiresFishFeature FunctionScopeSharing) "Private native runtime environment isolation"
   needProgram (RequiresFishFeature NulDelimitedCapture) "Native provider pathname byte preservation"
   frame <- gets materialFrame

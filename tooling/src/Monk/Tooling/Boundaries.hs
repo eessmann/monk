@@ -147,7 +147,7 @@ negativeCases =
   ]
 
 internalNegativeCases :: [Text]
-internalNegativeCases = ["PipelineBackgroundField", "RawVariableIdentifier", "RawSetIdentifier", "RawFunctionParameter", "CoerceIdentifier", "CrossOwnerEntryBody", "UnownedEntryBody", "WrongFunctionBody", "LoopAsFunctionRoot", "CoerceBodyKind", "IncompleteIntegerRequest", "UnownedArtifactPayload", "IncompletePrimitive", "PrimitiveScalarArgument", "CoercePrimitive", "CrossRegionScalar", "CoerceRegionScalar", "CrossLoopBodyTarget", "CrossScopeLoopTarget", "CrossScopeReturnTarget", "CrossScopeArgumentsTarget", "CoerceControlScope", "IncompleteSessionRequest", "SessionReplyCardinality", "CoerceSessionRequest", "CoerceEmission", "CoerceWorld", "CoerceDenseProof", "CoerceDenseUpdate", "CrossWorldDenseProof", "StaleDenseUpdate", "ReproveOldArrayShape", "DraftArtifactInspection", "CrossOwnerView", "UnquotedExecutable", "CoerceOwnedPlan", "CoerceArtifactPhase", "CoerceProvider", "UnownedLoopExit", "UnprovedNativeStatement", "SessionNativeCapability"]
+internalNegativeCases = ["PipelineBackgroundField", "RawVariableIdentifier", "RawSetIdentifier", "RawFunctionParameter", "CoerceIdentifier", "CrossOwnerEntryBody", "UnownedEntryBody", "WrongFunctionBody", "LoopAsFunctionRoot", "CoerceBodyKind", "IncompleteIntegerRequest", "UnownedArtifactPayload", "UnadmittedPlanMaterialization", "IncompletePrimitive", "PrimitiveScalarArgument", "CoercePrimitive", "CrossRegionScalar", "CoerceRegionScalar", "CrossLoopBodyTarget", "CrossScopeLoopTarget", "CrossScopeReturnTarget", "CrossScopeArgumentsTarget", "CoerceControlScope", "IncompleteSessionRequest", "SessionReplyCardinality", "CoerceSessionRequest", "CoerceEmission", "CoerceWorld", "CoerceDenseProof", "CoerceDenseUpdate", "CrossWorldDenseProof", "StaleDenseUpdate", "ReproveOldArrayShape", "DraftArtifactInspection", "CrossOwnerView", "UnquotedExecutable", "CoerceOwnedPlan", "CoerceArtifactPhase", "CoerceProvider", "UnownedLoopExit", "UnprovedNativeStatement", "SessionNativeCapability"]
 
 isPositive :: Text -> Bool
 isPositive name = name `elem` ["Positive", "InternalPositive", "PublicationPositive"]
@@ -182,6 +182,7 @@ matchesCase name raw = case name of
   "CoerceCommandName" -> mismatch "coerce"
   "RawCommandName" -> mismatch "commandname"
   "UnownedArtifactPayload" -> orderedWithin "does not export" "draftartifact" 30 diagnostics
+  "UnadmittedPlanMaterialization" -> mismatch "admissibleplan"
   "RawVariableIdentifier" -> mismatch "varscalar"
   "RawSetIdentifier" -> mismatch "set"
   "RawFunctionParameter" -> mismatch "mkfishfunction"

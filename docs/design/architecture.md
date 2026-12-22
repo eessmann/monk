@@ -234,13 +234,20 @@ The arithmetic source module correlates diagnostic spelling with the owned
 operator tree at normalization time.
 
 `Language.Fish.Translator.Plan` is the existential compilation facade.
-`Monk.Compiler.Artifact` owns complete materialization and its private draft
-constructor, so a caller cannot pair unrelated Fish or requirements with a
-normalized-plan token. Under `Language.Fish.Translator`, `Materialize` is the
-statement walker. It owns branches, loops, pipelines, input reads, function and
-source bodies and the closure of a child region, and orders each statement's
-operands, status capture and errexit check. Other concepts have their own
-owners:
+`Monk.Compiler.Admission` owns every whole-artifact decision in two steps. The
+precondition step judges a normalized plan's configuration, effects and reserved
+names, and returns the admissible plan that materialization requires. The final
+step checks every requirement the complete draft accumulated and returns the
+admitted artifact. Only this module constructs either witness, and it is private
+to the compiler library.
+`Monk.Compiler.Artifact` materializes an admissible plan into a draft. The
+native fast path and the general path accumulate requirements in the same
+materialization state, and a draft takes them only from that state, so a caller
+cannot pair unrelated Fish or requirements with a plan. Under
+`Language.Fish.Translator`, `Materialize` is the statement walker. It owns
+branches, loops, pipelines, input reads, function and source bodies and the
+closure of a child region, and orders each statement's operands, status capture
+and errexit check. Other concepts have their own owners:
 
 - `Words` owns fields, scalars, patterns, array writes, declarations and
   process substitution, and the session stages that substitution endpoints

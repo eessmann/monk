@@ -97,6 +97,7 @@ compileBundleLoader entry bundle = do
 
 compileMaterialization :: Bool -> P.SourcePlan -> Either (NonEmpty Diagnostic) PlannedBundle
 compileMaterialization separate plan = P.withSourcePlan plan $ \normalized -> do
-  draft <- Artifact.materializeArtifact separate normalized
+  admissible <- Artifact.admitPlan normalized
+  draft <- Artifact.materializeArtifact separate admissible
   artifact <- Artifact.admitArtifact draft
   pure (MkPlannedBundle (MkPlannedTranslation (Artifact.entryView artifact)))
