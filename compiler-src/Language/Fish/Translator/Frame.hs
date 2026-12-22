@@ -8,6 +8,7 @@
 module Language.Fish.Translator.Frame
   ( -- * Slot roles
     Slot (..),
+    BindingMarker (..),
     Helper (..),
 
     -- * Frames
@@ -19,15 +20,23 @@ module Language.Fish.Translator.Frame
     slotName,
     slotValue,
     slotElement,
-    helperSlot,
+    markerName,
     helperFunction,
     helperName,
     helperCommand,
 
+    -- * Private process metadata
+    launchOriginal,
+    launchWrapper,
+    launchMetadata,
+    sessionReply,
+    sessionTransport,
+
     -- * Derived slot sets
     SlotDemand (..),
-    SlotInitial (..),
     initialisedSlots,
+    sourceableSlots,
+    trapSlots,
     ChildMode (..),
     ChildFrame,
     childFrame,
@@ -51,19 +60,19 @@ import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Statement
 import Monk.Runtime.Abi2 (CliOpcode, abiVersion, cliOpcodeName)
 
--- | Every compiler-owned runtime name. A slot is a variable or, for the
--- helper roles, the function that owns a protocol.
+-- | Every compiler-owned runtime variable. The derived slot sets list roles in
+-- this order, which is the order of the generated initialisation.
 data Slot
   = SlotStatus
+  | SlotSourceOrigin
   | SlotErrexit
   | SlotSuppress
+  | SlotLastPid
   | SlotPipefail
   | SlotIfs
-  | SlotLastPid
-  | SlotActive
-  | SlotSourceOrigin
   | SlotSubstitutionExecuted
   | SlotSubstitutionStatus
+  | SlotActive
   | SlotNativePath
   | SlotNativeDescription
   | SlotNativeCapabilities
@@ -90,12 +99,16 @@ data Slot
   | SlotSessionMask
   | SlotSessionPacket
   | SlotSessionCapsule
-  | -- | The logical export marker of a user binding.
-    SlotBindingExport Identifier
-  | -- | The inherited environment value of a declared-but-unset user binding.
-    SlotBindingEnvironment Identifier
-  | SlotHelper Helper
-  deriving stock (Eq, Ord, Show)
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
+
+-- | Compiler-owned state that accompanies one user binding. A child snapshots
+-- the markers of the bindings it captures, so they are not frame slots.
+data BindingMarker
+  = -- | The logical export attribute.
+    ExportMarker
+  | -- | The inherited environment value of a declared-but-unset binding.
+    EnvironmentMarker
+  deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 -- | Compiler-owned functions.
 data Helper
@@ -147,17 +160,17 @@ suffix = \case
   SlotSessionMask -> "session_mask"
   SlotSessionPacket -> "session_packet"
   SlotSessionCapsule -> "session_capsule"
-  SlotBindingExport name -> "binding_export_" <> name
-  SlotBindingEnvironment name -> "binding_environment_" <> name
-  SlotHelper helper -> case helper of
-    NativeHelper -> "native"
-    IntegerHelper -> "native_integer"
-    WriterHelper -> "write"
-    SessionRequestHelper -> "session_request"
-    TrapExitHelper -> "trap_exit_run"
-    TrapErrHelper -> "trap_err_run"
-    EntryHelper -> "entry"
-    FinishHelper -> "finish"
+
+helperSuffix :: Helper -> Identifier
+helperSuffix = \case
+  NativeHelper -> "native"
+  IntegerHelper -> "native_integer"
+  WriterHelper -> "write"
+  SessionRequestHelper -> "session_request"
+  TrapExitHelper -> "trap_exit_run"
+  TrapErrHelper -> "trap_err_run"
+  EntryHelper -> "entry"
+  FinishHelper -> "finish"
 
 -- | A parsed reserved prefix. Every slot and temporary extends it with a
 -- valid suffix, so its variable and command names are valid by construction.
@@ -170,6 +183,26 @@ instance Show Frame where
 -- | The only way to obtain a frame.
 parseFrame :: Text -> Either Text Frame
 parseFrame = fmap MkFrame . ownedName
+
+-- | The environment that carries a standalone launch's original path across its
+-- re-execution. These names are fixed by the runtime, so no frame owns them.
+launchOriginal, launchWrapper :: Identifier
+launchOriginal = "MONK_LAUNCH_ORIGINAL"
+launchWrapper = "MONK_LAUNCH_WRAPPER"
+
+-- | Every launch name. Admission reserves them from the source, and a
+-- sourceable entry rejects a caller that holds one, in this order.
+launchMetadata :: [Identifier]
+launchMetadata = [launchOriginal, launchWrapper]
+
+sessionReply :: Identifier
+sessionReply = "MONK_SESSION_REPLY"
+
+-- | Every session transport name. Admission reserves them from a source that
+-- needs a session, and its entry rejects an environment that holds one, in
+-- this order.
+sessionTransport :: [Identifier]
+sessionTransport = ["MONK_SESSION_SOCKET", "MONK_SESSION_TOKEN", sessionReply, "MONK_SESSION_FDS"]
 
 -- | The reserved prefix, for namespace guards, ownership tests and temporaries.
 framePrefix :: Frame -> Text
@@ -194,15 +227,20 @@ slotValue frame = scalarVar . slot frame
 slotElement :: Frame -> Slot -> Int -> FishExpr TStr
 slotElement frame = elementVar . slot frame
 
-helperSlot :: Helper -> Slot
-helperSlot = SlotHelper
+-- | The variable that holds a marker of the given binding.
+markerName :: Frame -> BindingMarker -> Identifier -> Identifier
+markerName frame marker name = ownedIdentifier (frameName frame (role <> name))
+  where
+    role = case marker of
+      ExportMarker -> "binding_export_"
+      EnvironmentMarker -> "binding_environment_"
 
 -- | The function that owns a helper role.
 helperFunction :: Frame -> Helper -> OwnedName
-helperFunction frame = frameName frame . suffix . SlotHelper
+helperFunction frame = frameName frame . helperSuffix
 
 helperName :: Frame -> Helper -> Text
-helperName frame = slotName frame . SlotHelper
+helperName frame = identifierText . ownedIdentifier . helperFunction frame
 
 helperCommand :: Frame -> Helper -> CommandName
 helperCommand frame = ownedCommand . helperFunction frame
@@ -218,26 +256,100 @@ data SlotDemand = MkSlotDemand
   }
   deriving stock (Eq, Show)
 
-data SlotInitial = InitialLiteral Text | InitialSourceOrigin
-  deriving stock (Eq, Show)
+-- | Who gives a slot its first value, and how a child process obtains it.
+data SlotLifetime
+  = -- | Evaluator state of every entry mode, initialised when the plan demands
+    -- it. A child snapshots it.
+    EvaluatorState (SlotDemand -> Bool) InitialValue
+  | -- | State that only a standalone program can demand, because admission
+    -- limits its effects to standalone execution. A child snapshots it.
+    SessionState Text
+  | -- | The origin that trap diagnostics report. It exists, and a child
+    -- snapshots it, only where traps do.
+    TrapOrigin
+  | -- | Trap state. It is deliberately absent from the child snapshot: a Bash
+    -- child does not inherit its parent's handlers, so a child initialises
+    -- these slots again before its body.
+    TrapState Text
+  | -- | Set by the entry's own guards or runtime setup, not by initialisation.
+    -- A child snapshots it.
+    EntryCapability
+  | -- | Written by the statements that read it, so it has no initial value.
+    Scratch
 
--- | State slots in initialisation order, with the demand that selects each.
-stateSlots :: [(Slot, SlotDemand -> Bool, SlotInitial)]
-stateSlots =
-  [ (SlotStatus, const True, InitialLiteral "0"),
-    (SlotSourceOrigin, demandTraps, InitialSourceOrigin),
-    (SlotErrexit, demandErrexit, InitialLiteral "0"),
-    (SlotSuppress, demandErrexit, InitialLiteral "0"),
-    (SlotLastPid, demandSession, InitialLiteral ""),
-    (SlotPipefail, demandPipefail, InitialLiteral "0"),
-    (SlotIfs, demandIfs, InitialLiteral " \t\n"),
-    (SlotSubstitutionExecuted, demandSubstitution, InitialLiteral "0"),
-    (SlotSubstitutionStatus, demandSubstitution, InitialLiteral "0")
-  ]
+data InitialValue
+  = InitialLiteral Text
+  | -- | Zero in a standalone program; the caller's status when sourced.
+    InitialStatus
 
--- | The global slots a standalone program initialises for its demand.
-initialisedSlots :: SlotDemand -> [(Slot, SlotInitial)]
-initialisedSlots demand = [(role, initial) | (role, wanted, initial) <- stateSlots, wanted demand]
+-- | Every slot has exactly one lifetime. The slot sets below derive from this
+-- function, so a new slot does not compile until it is classified.
+slotLifetime :: Slot -> SlotLifetime
+slotLifetime = \case
+  SlotStatus -> EvaluatorState (const True) InitialStatus
+  SlotSourceOrigin -> TrapOrigin
+  SlotErrexit -> EvaluatorState demandErrexit (InitialLiteral "0")
+  SlotSuppress -> EvaluatorState demandErrexit (InitialLiteral "0")
+  SlotLastPid -> SessionState ""
+  SlotPipefail -> EvaluatorState demandPipefail (InitialLiteral "0")
+  SlotIfs -> EvaluatorState demandIfs (InitialLiteral " \t\n")
+  SlotSubstitutionExecuted -> EvaluatorState demandSubstitution (InitialLiteral "0")
+  SlotSubstitutionStatus -> EvaluatorState demandSubstitution (InitialLiteral "0")
+  SlotActive -> EntryCapability
+  SlotNativePath -> EntryCapability
+  SlotNativeDescription -> Scratch
+  SlotNativeCapabilities -> Scratch
+  SlotNativeChildDescriptors -> Scratch
+  SlotWriterStatus -> Scratch
+  SlotEntryFilename -> Scratch
+  SlotEntryDirectory -> Scratch
+  SlotModuleRoot -> Scratch
+  SlotIncoming -> Scratch
+  SlotResult -> Scratch
+  SlotTrapExit -> TrapState ""
+  SlotTrapErr -> TrapState ""
+  SlotTrapExitActive -> TrapState "0"
+  SlotTrapErrActive -> TrapState "0"
+  SlotTrapErrEnabled -> TrapState "1"
+  SlotTrapErrSaved -> Scratch
+  SlotPendingSignal -> TrapState "0"
+  SlotTrapExitStatus -> Scratch
+  SlotTrapErrStatus -> Scratch
+  SlotCallbackOrigin -> Scratch
+  SlotCallbackLine -> Scratch
+  SlotSessionEndpoint -> Scratch
+  SlotSessionFields -> Scratch
+  SlotSessionMask -> Scratch
+  SlotSessionPacket -> Scratch
+  SlotSessionCapsule -> Scratch
+
+-- | The global slots a standalone program initialises for its demand, given
+-- the origin of its source.
+initialisedSlots :: Text -> SlotDemand -> [(Slot, FishExpr TStr)]
+initialisedSlots origin demand = mapMaybe initial universe
+  where
+    initial role = (role,) . ExprLiteral <$> value (slotLifetime role)
+    value = \case
+      EvaluatorState wanted start | wanted demand -> Just (case start of InitialLiteral literal -> literal; InitialStatus -> "0")
+      SessionState literal | demandSession demand -> Just literal
+      TrapOrigin | demandTraps demand -> Just origin
+      _ -> Nothing
+
+-- | The local slots a sourceable frame initialises, given its incoming status.
+-- It takes every evaluator slot, whatever the plan demands.
+sourceableSlots :: FishExpr TStr -> [(Slot, FishExpr TStr)]
+sourceableSlots incoming = sortOn (position . fst) (mapMaybe initial universe)
+  where
+    initial role = case slotLifetime role of
+      EvaluatorState _ start -> Just (role, case start of InitialLiteral literal -> ExprLiteral literal; InitialStatus -> incoming)
+      _ -> Nothing
+    -- Sourceable output sets the suppression slot after pipefail.
+    position role = if role == SlotSuppress then (SlotPipefail, True) else (role, False)
+
+-- | The slots that own trap handlers, which a program with traps and each of
+-- its children initialise for themselves.
+trapSlots :: [(Slot, Text)]
+trapSlots = [(role, literal) | role <- universe, TrapState literal <- [slotLifetime role]]
 
 data ChildMode = SubstitutionChild | IsolatedChild
   deriving stock (Eq, Show)
@@ -254,13 +366,19 @@ data ChildFrame = MkChildFrame
 childFrame :: Frame -> ChildMode -> Bool -> ChildFrame
 childFrame = MkChildFrame
 
--- | Every slot any initialisation with the same trap state can produce, plus
--- the sourceable activity marker and the captured runtime path. It is the
--- initialised set of the widest demand, so it covers every initialised set.
+-- | The slots a child restores from its parent. They cover every initialised
+-- slot that a program with the same trap state can have; 'trapSlots' are the
+-- only initialised slots that a child does not take from its parent.
 childSnapshotSlots :: ChildFrame -> [Slot]
-childSnapshotSlots child = map fst (initialisedSlots widest) <> [SlotActive, SlotNativePath]
+childSnapshotSlots child = filter (carried . slotLifetime) universe
   where
-    widest = MkSlotDemand (childTraps child) True True True True True
+    carried = \case
+      EvaluatorState _ _ -> True
+      SessionState _ -> True
+      TrapOrigin -> childTraps child
+      TrapState _ -> False
+      EntryCapability -> True
+      Scratch -> False
 
 -- | How a native call reaches the runtime: through the private helper
 -- function, the validated path capability, or by replacing the process.
@@ -269,10 +387,7 @@ data NativeEntry = ThroughHelper | ThroughPath | ThroughExec
 
 -- | A recognised native call. The opcode is absent for a path invocation
 -- that does not use the ABI call form, such as a capability description.
-data NativeCall = MkNativeCall
-  { nativeCallEntry :: NativeEntry,
-    nativeCallOpcode :: Maybe CliOpcode
-  }
+newtype NativeCall = MkNativeCall {nativeCallOpcode :: Maybe CliOpcode}
   deriving stock (Eq, Show)
 
 protocol :: CliOpcode -> [ExprOrRedirect]
@@ -282,24 +397,24 @@ protocol operation = map literalArg ["--abi", show abiVersion, toText (cliOpcode
 nativeCall :: Frame -> NativeEntry -> CliOpcode -> [ExprOrRedirect] -> FishStatement
 nativeCall frame entry operation operands = case entry of
   ThroughHelper -> Stmt (Command (helperCommand frame NativeHelper) arguments)
-  ThroughPath -> Stmt (Decorated DecCommand (CommandExpr (variableExecutable (slot frame SlotNativePath)) arguments))
+  ThroughPath -> nativePathInvocation frame arguments
   ThroughExec -> Stmt (Exec (variableExecutable (slot frame SlotNativePath)) arguments)
   where
     arguments = protocol operation <> operands
 
 -- | A direct invocation of the runtime path outside the ABI call form.
 nativePathInvocation :: Frame -> [ExprOrRedirect] -> FishStatement
-nativePathInvocation frame arguments = Stmt (Decorated DecCommand (CommandExpr (variableExecutable (slot frame SlotNativePath)) arguments))
+nativePathInvocation frame = externalPath (slot frame SlotNativePath)
 
 -- | The inverse of 'nativeCall' and 'nativePathInvocation' on one command.
 recogniseNativeCall :: Frame -> FishCommand grammar t -> Maybe NativeCall
 recogniseNativeCall frame = \case
   Command name arguments
-    | name == helperCommand frame NativeHelper -> Just (MkNativeCall ThroughHelper (opcode arguments))
+    | name == helperCommand frame NativeHelper -> Just (MkNativeCall (opcode arguments))
   CommandExpr executable arguments
-    | runtimePath executable -> Just (MkNativeCall ThroughPath (opcode arguments))
+    | runtimePath executable -> Just (MkNativeCall (opcode arguments))
   Exec executable arguments
-    | runtimePath executable -> Just (MkNativeCall ThroughExec (opcode arguments))
+    | runtimePath executable -> Just (MkNativeCall (opcode arguments))
   _ -> Nothing
   where
     runtimePath = foldExecutable (const False) (== slot frame SlotNativePath)

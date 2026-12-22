@@ -54,12 +54,15 @@ normalizeSourceCall statement token arguments = case arguments of
     when (name `elem` nSourceStack before) (reject token "source-cycle" "Recursive source cycles are outside the initial envelope")
     root <- maybe (reject token "source-parse" "Dependency has no parse root") pure (prRoot parsed)
     scopedControl (Control.withSourceControl (if any P.guaranteesField argvValue then Control.OwnSourceArguments else Control.BorrowCallerArguments)) $ \bodyRoot _ -> do
-      modify' (enterBody (SourcedBody (SourcedDocument text (prTokenPositions parsed) origin name (functionNames root) (sourceNames root))))
+      modify' (enterBody (SourcedBody SourcedDocument {sourcedText = DocumentText text (prTokenPositions parsed), sourcedNames = documentNames root, sourcedOrigin = origin, sourcedPath = name}))
       body <- statement root
       after <- get
       let owned = P.scopedBody bodyRoot [body]
       pure (P.SourceBody request owned, leaveSource before after)
   [] -> reject token "source-target" "Source requires a target operand"
+
+documentNames :: Token -> DocumentNames
+documentNames root = DocumentNames {documentFunctions = functionNames root, documentReserved = sourceNames root}
 
 -- | Proved operands are parsed once during translation and then use the same
 -- statement normalizer as the enclosing script. No eval reaches the renderer.
@@ -85,7 +88,7 @@ normalizeEval statement token operands = do
       name = maybe "<input>" (srcFile . rangeStart) range <> ":eval:" <> show ordinal
       parsed = parseBashFragment (toString name) source
   root <- maybe (reject token "eval-parse" "Proved eval source is not a valid Bash program") pure (prRoot parsed)
-  modify' (enterBody (EvalBody source (prTokenPositions parsed) (functionNames root) (sourceNames root)))
+  modify' (enterBody (EvalBody (DocumentText source (prTokenPositions parsed)) (documentNames root)))
   body <- statement root
   modify' (leaveEval before)
   pure $ case body of
@@ -111,7 +114,7 @@ normalizeTrap statement token operands = do
           parsed = parseBashFragment (toString file) handler
       root <- maybe (reject token "trap-parse" "Literal trap body is not valid Bash syntax") pure (prRoot parsed)
       scopedControl Control.withHandlerControl $ \bodyRoot _ -> do
-        modify' (enterBody (HandlerBody handler (prTokenPositions parsed)))
+        modify' (enterBody (HandlerBody (DocumentText handler (prTokenPositions parsed))))
         body <- statement root
         unless (admittedHandler body) (reject token "trap-body" "Initial callbacks require builtin/scalar control flow without external lookup or context transfers")
         after <- get

@@ -15,9 +15,8 @@ import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Effects qualified as Effects
-import Language.Fish.DSL.Executable (commandName)
+import Language.Bash.Plan.Name (SourceName, callCommand, sourceIdentifier)
 import Language.Fish.DSL.Internal
-import Language.Fish.DSL.Name (identifier)
 import Language.Fish.Translator.Frame (Frame, NativeEntry (ThroughPath), Slot (SlotNativePath, SlotStatus), nativeCall, slot)
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
 import Language.Fish.Translator.Statement
@@ -118,16 +117,15 @@ lowerStatement root (P.Statement range node) = case node of
   P.DeclarationCommand [P.DeclareExport storage name (Just value)] -> do
     ordinaryStorage storage
     guard (name /= "IFS")
-    target <- binding name
     expression <- scalar value
     putStatus ZeroStatus
-    pure [assign [SetGlobal, SetExport, SetUnpath] target expression]
+    pure [assign [SetGlobal, SetExport, SetUnpath] (sourceIdentifier name) expression]
   P.SetArguments target values -> do
     Control.consumeSetArguments root target `seq` pure ()
     wholeProgramOnly
     arguments <- concat <$> traverse word values
     putStatus ZeroStatus
-    pure [builtin "set" ([literalArg "argv"] <> arguments)]
+    pure [setCommand [] "argv" arguments]
   P.Invoke (P.Builtin "echo") values -> do
     literals <- lift (traverse literalWord values)
     (newline, output) <- lift (nativeEcho literals)
@@ -150,9 +148,9 @@ lowerStatement root (P.Statement range node) = case node of
     let preparation = case target of P.Function _ -> settle incoming; _ -> []
     invocation <- case target of
       P.Builtin ":" -> pure (builtin "true" arguments)
-      P.Builtin name -> (`builtin` arguments) <$> command name
+      P.Builtin name -> pure (builtin (callCommand name) arguments)
       P.External name -> pure (externalSite frame range name arguments)
-      P.Function name -> (`callFunction` arguments) <$> command name
+      P.Function name -> pure (callFunction (callCommand name) arguments)
     pure (preparation <> [invocation])
   P.Pipeline children -> do
     wholeProgramOnly
@@ -205,13 +203,12 @@ stage region = P.withScopedBody (P.childBody region) $ \_ statements -> case con
     flatten (P.Statement _ (P.Sequence body)) = concatMap flatten body
     flatten value = [value]
 
-assignment :: P.Storage -> Text -> P.Scalar -> Native [FishStatement]
+assignment :: P.Storage -> SourceName -> P.Scalar -> Native [FishStatement]
 assignment storage name value = do
   ordinaryStorage storage
   guard (name /= "IFS")
-  target <- binding name
   expression <- scalar value
-  pure [assign [SetGlobal, SetUnpath] target expression]
+  pure [assign [SetGlobal, SetUnpath] (sourceIdentifier name) expression]
 
 ordinaryStorage :: P.Storage -> Native ()
 ordinaryStorage P.Global = wholeProgramOnly
@@ -232,7 +229,7 @@ word _ = lift Nothing
 scalar :: P.Scalar -> Native (FishExpr TStr)
 scalar = \case
   P.Literal value -> pure (ExprLiteral value)
-  P.Variable name | name `notElem` ["IFS", "_"] -> scalarVar <$> binding name
+  P.Variable name | name `notElem` ["IFS", "_"] -> pure (scalarVar (sourceIdentifier name))
   P.Positional index -> pure (elementVar "argv" index)
   P.ArgumentCount -> pure (countOf "argv")
   P.LastStatus -> status
@@ -241,14 +238,6 @@ scalar = \case
 
 status :: Native (FishExpr TStr)
 status = gets ((\case FishStatus -> scalarVar "status"; ZeroStatus -> ExprLiteral "0"; SourceStatus name -> scalarVar name) . nativeStatus)
-
--- Normalization admits portable names; any other name leaves the plan to the
--- general materializer, which reports it.
-binding :: Text -> Native Identifier
-binding = lift . rightToMaybe . identifier
-
-command :: Text -> Native CommandName
-command = lift . rightToMaybe . commandName
 
 externalSite :: Frame -> Maybe SourceRange -> Text -> [ExprOrRedirect] -> FishStatement
 externalSite frame range name arguments =

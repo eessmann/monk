@@ -38,7 +38,7 @@ sourceableEntry cfg bindings nativeOperations frame identityTag incomingValue wr
   [assign [SetLocal] (slot frame SlotIncoming) incomingValue]
     <> privateGuardsWithCaptured guardFailure captured frame (slotName frame SlotIncoming) markerGuards
   where
-    markerGuards = foldr (\name next -> guardWhen (queryVariable [] name) ("reserved launcher metadata " <> identifierText name) next) (callerGuards bindings (callerContract cfg) execution) ["MONK_LAUNCH_ORIGINAL", "MONK_LAUNCH_WRAPPER"]
+    markerGuards = foldr (\name next -> guardWhen (queryVariable [] name) ("reserved launcher metadata " <> identifierText name) next) (callerGuards bindings (callerContract cfg) execution) launchMetadata
     captured = [slotName frame SlotNativePath | wrapper /= helperFunction frame EntryHelper && not (S.null nativeOperations)]
     wrapperName = identifierText (ownedIdentifier wrapper)
     finish = helperName frame FinishHelper
@@ -62,15 +62,8 @@ sourceableEntry cfg bindings nativeOperations frame identityTag incomingValue wr
       ]
     bodyExecution =
       NativeRuntime.nativeRuntimeSetup cfg frame nativeOperations
-        <> [ assign [SetLocal] (slot frame SlotActive) (ExprLiteral identityTag),
-             assign [SetLocal] (slot frame SlotStatus) (slotValue frame SlotIncoming),
-             assign [SetLocal] (slot frame SlotErrexit) (ExprLiteral "0"),
-             assign [SetLocal] (slot frame SlotPipefail) (ExprLiteral "0"),
-             assign [SetLocal] (slot frame SlotSuppress) (ExprLiteral "0"),
-             assign [SetLocal] (slot frame SlotIfs) (ExprLiteral " \t\n"),
-             assign [SetLocal] (slot frame SlotSubstitutionExecuted) (ExprLiteral "0"),
-             assign [SetLocal] (slot frame SlotSubstitutionStatus) (ExprLiteral "0")
-           ]
+        <> [assign [SetLocal] (slot frame SlotActive) (ExprLiteral identityTag)]
+        <> [assign [SetLocal] (slot frame role) value | (role, value) <- sourceableSlots (slotValue frame SlotIncoming)]
         <> helpers
         <> (if S.member NativeDirectory nativeOperations then Directory.directorySetup cfg frame else [])
         <> body
@@ -106,7 +99,7 @@ privateGuardChecks :: [Text] -> Frame -> Text -> [(FishStatement, Text)]
 privateGuardChecks captured frame incoming =
   [ (namesMatch (builtin "functions" [literalArg "--all", literalArg "--names"]) [], "private function namespace is occupied"),
     ( namesMatch
-        (builtin "set" [literalArg "--names"])
+        variableNames
         [PipeTo [] (builtin "string" [literalArg "match", literalArg "--invert", literalArg "--regex", literalArg "--", arg (ExprLiteral ("^(" <> T.intercalate "|" excluded <> ")$"))]) | not (null excluded)],
       "private variable namespace is occupied"
     )
@@ -159,7 +152,7 @@ standaloneBindingGuards bindings = concatMap bindingGuard (S.toAscList (S.delete
 sessionEnvironmentGuards :: [FishStatement]
 sessionEnvironmentGuards =
   [ ifStatements [queryVariable [] name] (standaloneFailure ("private session binding " <> identifierText name)) []
-  | name <- ["MONK_SESSION_SOCKET", "MONK_SESSION_TOKEN", "MONK_SESSION_REPLY", "MONK_SESSION_FDS"]
+  | name <- sessionTransport
   ]
 
 -- Arrays are owned by the translated program. An ambient scalar with the same

@@ -20,8 +20,6 @@ module Language.Fish.Translator.Context
     runtimeSlot,
     bindingName,
     bindingSlot,
-    parseBindings,
-    checkedCommand,
     registerHelpers,
     needProgram,
     mergeRequirement,
@@ -44,10 +42,11 @@ import Data.Set qualified as S
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Effects qualified as Effects
+import Language.Bash.Plan.Name (SourceName, sourceIdentifier)
 import Language.Fish.DSL.Argument
-import Language.Fish.DSL.Executable (OwnedName, commandName, ownedCommand, ownedIdentifier)
+import Language.Fish.DSL.Executable (OwnedName, ownedCommand, ownedIdentifier)
 import Language.Fish.DSL.Internal
-import Language.Fish.DSL.Name (encodedIdentifier, identifier, numberedIdentifier)
+import Language.Fish.DSL.Name (encodedIdentifier, numberedIdentifier)
 import Language.Fish.Translator.Binding qualified as Binding
 import Language.Fish.Translator.Frame
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
@@ -84,7 +83,7 @@ data Materialization scope = MkMaterialization
     materialAssignment :: Bool,
     materialRange :: Maybe SourceRange,
     materialDiagnostics :: [Diagnostic],
-    materialBindings :: S.Set Identifier,
+    materialBindings :: S.Set SourceName,
     materialSeparate :: Bool,
     materialModules :: M.Map FilePath FishStatement,
     materialLoops :: [LoopFrame scope],
@@ -99,7 +98,7 @@ data Materialization scope = MkMaterialization
 
 -- | State before a root body is lowered. A session keeps source members in
 -- the entry, because its evaluator receives one complete program.
-initialMaterialization :: Control.Root scope -> Frame -> TranslateConfig -> Text -> Effects.Effects -> S.Set Identifier -> Bool -> Materialization scope
+initialMaterialization :: Control.Root scope -> Frame -> TranslateConfig -> Text -> Effects.Effects -> S.Set SourceName -> Bool -> Materialization scope
 initialMaterialization root frame config identityTag effects bindings separate =
   MkMaterialization
     { materialRoot = root,
@@ -186,28 +185,12 @@ runtimeSlot :: Slot -> Materialize scope Identifier
 runtimeSlot role = gets ((`slot` role) . materialFrame)
 
 -- | The Fish variable that carries a source binding.
-bindingName :: Text -> Materialize scope Identifier
-bindingName name = do
-  frame <- gets materialFrame
-  bindingSlot frame <$> parsed (identifier name)
+bindingName :: SourceName -> Materialize scope Identifier
+bindingName name = gets ((`bindingSlot` name) . materialFrame)
 
 -- | Bash's IFS lives in a compiler slot; every other binding keeps its name.
-bindingSlot :: Frame -> Identifier -> Identifier
-bindingSlot frame name = if name == "IFS" then slot frame SlotIfs else name
-
--- | Source names enter materialization here. Normalization admits portable
--- names only, so a rejection reports a plan that did not come from it.
-parseBindings :: S.Set Text -> Either (NonEmpty Diagnostic) (S.Set Identifier)
-parseBindings = either rejectedName (pure . S.fromList) . traverse identifier . S.toList
-
-checkedCommand :: Text -> Materialize scope CommandName
-checkedCommand = parsed . commandName
-
-parsed :: Either Text value -> Materialize scope value
-parsed = lift . either rejectedName pure
-
-rejectedName :: Text -> Either (NonEmpty Diagnostic) value
-rejectedName message = Left (planDiagnostic "source-name" message :| [])
+bindingSlot :: Frame -> SourceName -> Identifier
+bindingSlot frame name = if name == "IFS" then slot frame SlotIfs else sourceIdentifier name
 
 registerHelpers :: [FishStatement] -> Materialize scope ()
 registerHelpers statements = do
@@ -241,7 +224,7 @@ needNative operation reason = do
   helpers <- gets materialHelpers
   unless (operation `elem` [NativeExec, NativeWrite] || helperName frame NativeHelper `elem` Helpers.names helpers) $ do
     bindings <- gets materialBindings
-    registerHelpers [NativeRuntime.nativeRuntimeDefinition frame bindings]
+    registerHelpers [NativeRuntime.nativeRuntimeDefinition frame (S.map sourceIdentifier bindings)]
 
 setSourceStatus :: FishExpr TStr -> Materialize scope FishStatement
 setSourceStatus value = do
@@ -305,12 +288,14 @@ externalHelper executable = do
   pure (ownedCommand owned)
 
 -- | Project every represented source binding into an external environment.
-environmentShadows :: Frame -> Identifier -> S.Set Identifier -> [FishStatement]
-environmentShadows frame temporary names = Binding.environmentShadows temporary (map (Binding.bindingRuntime frame) (S.toAscList (S.delete "IFS" names)))
+environmentShadows :: Frame -> Identifier -> S.Set SourceName -> [FishStatement]
+environmentShadows frame temporary names = Binding.environmentShadows temporary (map (Binding.bindingRuntime frame . sourceIdentifier) (S.toAscList (S.delete "IFS" names)))
 
-arrayWrite :: P.Storage -> Identifier -> Text -> [ExprOrRedirect] -> [FishStatement]
-arrayWrite storage name target values =
-  let write flags = builtin "set" (map literalArg (flags <> ["--unexport", "--unpath", target]) <> values)
+-- | Write a whole array, or only the element at a one-based index.
+arrayWrite :: P.Storage -> Identifier -> Maybe Int -> [ExprOrRedirect] -> [FishStatement]
+arrayWrite storage name element values =
+  let write flags = maybe (setCommand (attributes flags) name) (setElement (attributes flags) name) element values
+      attributes flags = flags <> ["--unexport", "--unpath"]
    in case storage of
         P.Global -> [write ["--global"]]
         P.CallerGlobal _ -> [write ["--global"]]

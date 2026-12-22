@@ -1,18 +1,17 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module InternalPositive (inspectDense, inspectArtifact, inspectView, quotedExecutable, ownedLoopExit, inspectNative, materializeNormalized, ownedRegion, boundedPrimitive, ownedEntry, integerPrimitive, ownedFunction, standaloneLoop) where
+module InternalPositive (appendDense, inspectArtifact, inspectView, quotedExecutable, ownedLoopExit, inspectNative, materializeNormalized, ownedRegion, boundedPrimitive, ownedEntry, integerPrimitive, ownedFunction, standaloneLoop) where
 
 import Control.Monad ((>=>))
 import qualified Data.Functor.Identity as Identity
-import qualified Data.Text as T
 import Language.Bash.Arithmetic.Plan (BinaryOperator (Add))
 import Language.Bash.Plan (ForBody, OwnedPlan, Statement (..), forBody)
 import qualified Language.Bash.Plan as P
 import qualified Language.Bash.Plan.Control as Control
 import Language.Bash.Plan.Effects (nativeRegionStatement, proveNativeRegion)
 import Language.Bash.Plan.Normalize.Control (Control, breakStatement, rootWitness, withLoopControl)
-import Language.Bash.Plan.Normalize.State (DenseUpdate, FlowFacts, lookupDense, writeDenseAt)
+import Language.Bash.Plan.Normalize.State (DenseFailure, DenseWrite (AppendElements), Normalization, updateDense)
 import Language.Fish.DSL.Internal (CommandGrammar (..), ExprOrRedirect (..), FishCommand (..), FishExpr (..), FishStatement (..), FishType (..), Script, variableExecutable)
 import Language.Fish.Translator.Emission (renderEmission)
 import Language.Fish.Translator.Frame (Frame)
@@ -23,10 +22,9 @@ import Monk.Compiler.Context (Context)
 import Monk.Runtime.Abi2 (CliOpcode (CliSplit))
 import Monk.Translation.Types (EntryMode (Standalone))
 
-inspectDense :: FlowFacts world -> T.Text -> Int -> Maybe (DenseUpdate world)
-inspectDense facts name index = do
-  proof <- lookupDense facts name
-  writeDenseAt facts proof index
+-- A write is proved and applied against the current facts in one step.
+appendDense :: Normalization scope -> Either DenseFailure (Normalization scope)
+appendDense = updateDense "values" (AppendElements 1)
 
 inspectArtifact :: Artifact owner target entry provider Admitted -> Script
 inspectArtifact = artifactEntry
@@ -64,7 +62,7 @@ standaloneLoop = Control.withEntryControl Standalone ownedLoopExit
 
 -- Only the entry root minted from this context can seal its normalized body.
 ownedEntry :: Context owner target entry provider -> OwnedPlan owner target entry provider Normalized
-ownedEntry context = Control.withContextControl context $ \root _ -> P.sealSourcePlan context (P.entryBody root []) mempty
+ownedEntry context = Control.withContextControl context $ \root _ -> P.sealSourcePlan context (P.entryBody root []) mempty mempty
 
 ownedFunction :: Control outer -> Statement outer
 ownedFunction control = Control.withFunctionControl "f" control $ \root _ -> Statement Nothing (P.DefineFunction "f" (P.scopedBody root []))

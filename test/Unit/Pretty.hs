@@ -9,6 +9,7 @@ import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
 import Language.Fish.DSL hiding (stdout)
 import Language.Fish.DSL qualified as AST
+import Language.Fish.DSL.Executable (ownedName)
 import Language.Fish.DSL.Internal qualified as Internal
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit as H
@@ -28,6 +29,11 @@ unitPrettyTests =
         for_ ["if", "!", "return", "exec", "", "bad\0name"] $ \name ->
           H.assertBool ("reject executable " <> toString name) (isLeft (commandName name))
         renderDsl (script [stmt (command "x\ny" [])]) @?= "'x'\\n'y'",
+      H.testCase "Compiler-owned names avoid every Fish reserved word" $ do
+        for_ ["_", "if", "monk", "", "x_;y"] $ \name ->
+          H.assertBool ("reject owned name " <> toString name) (isLeft (ownedName name))
+        for_ ["__", "_x", "__monk_0"] $ \name ->
+          H.assertBool ("accept owned name " <> toString name) (isRight (ownedName name)),
       H.testCase "Function names and flag operands remain single tokens" $ do
         renderDsl (script [stmt (function "x; false" [FuncOnEvent "e; false", FuncUnknownFlag "--x; false"] [] (block (stmt (command "true" []) NE.:| [])))])
           @?= "function 'x; false' --on-event 'e; false' '--x; false'\n  true\nend",

@@ -20,6 +20,7 @@ where
 import Control.Monad.State.Strict (gets)
 import Data.ByteString qualified as BS
 import Language.Bash.Plan qualified as P
+import Language.Bash.Plan.Name (SourceName)
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Binding qualified as Binding
@@ -97,7 +98,7 @@ listFields = fmap (\temporary -> [listArgument temporary])
 listArgument :: Identifier -> SomeArgument
 listArgument = SomeArgument . ListArgument . listVar
 
-materializeArrayWrite :: ChildMaterializer scope -> P.Storage -> Text -> [P.Word] -> Bool -> Materialize scope [FishStatement]
+materializeArrayWrite :: ChildMaterializer scope -> P.Storage -> SourceName -> [P.Word] -> Bool -> Materialize scope [FishStatement]
 materializeArrayWrite child storage name values append = do
   arguments <- materializeWords child values
   target <- bindingName name
@@ -105,8 +106,8 @@ materializeArrayWrite child storage name values append = do
   grouped <- gets materialAssignment
   pure $ renderEmission $ do
     fields <- Region.fieldsEmission arguments
-    let operands = [arg (ExprVariable (VarAll target)) | append] <> map argumentExpression fields
-    pure (arrayWrite storage target (identifierText target) operands <> [status | not grouped])
+    let operands = [arg (listVar target) | append] <> map argumentExpression fields
+    pure (arrayWrite storage target Nothing operands <> [status | not grouped])
 
 materializeScalar :: ChildMaterializer scope -> P.Scalar -> Materialize scope (Emission (FishExpr TStr))
 materializeScalar child = \case
@@ -142,35 +143,29 @@ materializeScalar child = \case
     target <- bindingName name
     temporary <- fresh "parameter_alternate"
     value <- materializeScalar child alternative
-    let exists = builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral (identifierText target <> "[1]"))]
-        nonempty = builtin "test" [arg (ExprLiteral "-n"), arg (scalarVar target)]
-        predicate = if nullSensitive then [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf exists) [JCAnd (jobOf nonempty)]))] else [exists]
+    let predicate = parameterPresent nullSensitive target 1 (scalarVar target)
     pure (emit [assign [SetLocal] temporary (ExprLiteral ""), ifStatements predicate (renderEmission (fmap (\expression -> [assign [] temporary expression]) value)) []] >> pure (scalarVar temporary))
   P.Variable name -> pure . scalarVar <$> bindingName name
   P.ArrayElement name index -> do
     target <- bindingName name
-    pure (pure (ExprQuotedVariable (VarIndex target (IndexSingle (ExprNumLiteral (index + 1))))))
+    pure (pure (elementVar target (index + 1)))
   P.ArrayLength name -> do
     target <- bindingName name
-    pure (pure (ExprQuotedCommandSubst (builtin "count" [arg (ExprVariable (VarAll target))] :| [])))
+    pure (pure (countOf target))
   P.PositionalAlternate index nullSensitive alternative -> do
     temporary <- fresh "positional_alternate"
     value <- materializeScalar child alternative
-    let current = ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral index)))
-        exists = builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral ("argv[" <> show index <> "]"))]
-        nonempty = builtin "test" [arg (ExprLiteral "-n"), arg current]
-        predicate = if nullSensitive then [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf exists) [JCAnd (jobOf nonempty)]))] else [exists]
+    let current = elementVar "argv" index
+        predicate = parameterPresent nullSensitive "argv" index current
     pure (emit [assign [SetLocal] temporary (ExprLiteral ""), ifStatements predicate (renderEmission (fmap (\expression -> [assign [] temporary expression]) value)) []] >> pure (scalarVar temporary))
   P.PositionalDefault index nullSensitive alternative -> do
     temporary <- fresh "positional_default"
     fallback <- materializeScalar child alternative
-    let current = ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral index)))
-        exists = builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral ("argv[" <> show index <> "]"))]
-        nonempty = builtin "test" [arg (ExprLiteral "-n"), arg current]
-        predicate = if nullSensitive then [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf exists) [JCAnd (jobOf nonempty)]))] else [exists]
+    let current = elementVar "argv" index
+        predicate = parameterPresent nullSensitive "argv" index current
     pure (emit [assign [SetLocal] temporary (ExprLiteral ""), ifStatements predicate [assign [] temporary current] (renderEmission (fmap (\expression -> [assign [] temporary expression]) fallback))] >> pure (scalarVar temporary))
-  P.Positional index -> pure (pure (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral index)))))
-  P.ArgumentCount -> pure (pure (ExprQuotedCommandSubst (builtin "count" [arg (ExprVariable (VarAll "argv"))] :| [])))
+  P.Positional index -> pure (pure (elementVar "argv" index))
+  P.ArgumentCount -> pure (pure (countOf "argv"))
   P.LastBackgroundPid -> do name <- runtimeSlot SlotLastPid; pure (pure (scalarVar name))
   P.LastStatus -> pure . scalarVar <$> runtimeSlot SlotStatus
   P.Concat values | Just literals <- traverse (\case P.Literal value -> Just value; _ -> Nothing) values -> pure (pure (ExprLiteral (mconcat literals)))
@@ -212,9 +207,7 @@ materializeScalar child = \case
     temporary <- fresh "parameter"
     value <- materializeScalar child alternative
     frame <- gets materialFrame
-    let exists = builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral (identifierText target <> "[1]"))]
-        nonempty = builtin "test" [arg (ExprLiteral "-n"), arg (scalarVar target)]
-        predicate = if nullSensitive then [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf exists) [JCAnd (jobOf nonempty)]))] else [exists]
+    let predicate = parameterPresent nullSensitive target 1 (scalarVar target)
         otherwiseBody = renderEmission (fmap (\expression -> [assign [] temporary expression] <> (if assignValue then Binding.writeBinding (Binding.bindingRuntime frame target) storage (scalarVar temporary) else [])) value)
     pure (emit [assign [SetLocal] temporary (ExprLiteral ""), ifStatements predicate [assign [] temporary (scalarVar target)] otherwiseBody] >> pure (scalarVar temporary))
   P.ArithmeticValue site expression bindings -> do
@@ -223,6 +216,15 @@ materializeScalar child = \case
     origin <- diagnosticOriginExpression
     let terminate = if traps then Traps.exitWithStatusAt frame origin (ExprLiteral "1") else builtin "exit" [arg (ExprLiteral "1")]
     invokeArithmetic (Evaluate ArithmeticExpansion site expression bindings [terminate]) (const [])
+
+-- | Whether a parameter operation keeps the parameter's own value: its element
+-- exists and, for the colon forms, the value is nonempty too.
+parameterPresent :: Bool -> Identifier -> Int -> FishExpr TStr -> [FishStatement]
+parameterPresent nullSensitive name index value
+  | nullSensitive = [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf exists) [JCAnd (jobOf (testNonempty value))]))]
+  | otherwise = [exists]
+  where
+    exists = queryElement [] name index
 
 materializeDeclarations :: ChildMaterializer scope -> [P.Declaration] -> Materialize scope [FishStatement]
 materializeDeclarations child declarations = do
@@ -260,7 +262,7 @@ materializePatterns :: ChildMaterializer scope -> Identifier -> [P.Pattern] -> M
 materializePatterns _ _ [] = pure [builtin "false" []]
 materializePatterns child input (patternValue : remaining) = do
   parts <- materializePatternParts child patternValue
-  match <- matchPattern "Lazy quote-aware case pattern" patternValue
+  match <- matchPattern Primitive.CasePattern patternValue
   tailValue <- materializePatterns child input remaining
   pure $ renderEmission $ fmap (\values -> [ifStatements [match (scalarVar input) values] [builtin "true" []] tailValue]) parts
 

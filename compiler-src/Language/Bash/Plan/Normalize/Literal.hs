@@ -9,7 +9,6 @@
 -- | Pure literal encodings and scalar facts shared by the normalization core.
 module Language.Bash.Plan.Normalize.Literal
   ( decimalIndex,
-    validName,
     noPathnameExpansion,
     indexedParameter,
     ansiBytes,
@@ -21,11 +20,12 @@ module Language.Bash.Plan.Normalize.Literal
 where
 
 import Data.ByteString qualified as BS
-import Data.Char (digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, isOctDigit, toUpper)
+import Data.Char (digitToInt, isDigit, isHexDigit, isOctDigit, toUpper)
 import Data.List (lookup)
 import Data.Text qualified as T
 import Language.Bash.Arithmetic.Plan qualified as A
 import Language.Bash.Plan qualified as P
+import Language.Bash.Plan.Name (SourceName, sourceName)
 import Numeric (showHex)
 import ShellCheck.AST (Id (..), pattern T_Literal)
 
@@ -39,15 +39,7 @@ decimalIndex value
       pure (fromInteger integer)
   | otherwise = Nothing
 
-asciiLetter :: Char -> Bool
-asciiLetter character = isAsciiLower character || isAsciiUpper character
-
-validName :: Text -> Bool
-validName name = case T.uncons name of
-  Just (leading, rest) -> (asciiLetter leading || leading == '_') && T.all (\c -> asciiLetter c || isDigit c || c == '_') rest
-  Nothing -> False
-
-noPathnameExpansion :: (Text -> Maybe Text) -> P.Scalar -> Bool
+noPathnameExpansion :: (SourceName -> Maybe Text) -> P.Scalar -> Bool
 noPathnameExpansion constant = \case
   P.Literal value -> safe value
   P.Variable name -> maybe False safe (constant name)
@@ -60,10 +52,10 @@ noPathnameExpansion constant = \case
   where
     safe = not . T.any (`elem` ("*?[" :: String))
 
-indexedParameter :: Text -> Maybe (Text, Int)
+indexedParameter :: Text -> Maybe (SourceName, Int)
 indexedParameter value = do
-  let (name, rest) = T.breakOn "[" value
-  guard (validName name)
+  let (spelling, rest) = T.breakOn "[" value
+  name <- rightToMaybe (sourceName spelling)
   digits <- T.stripPrefix "[" rest >>= T.stripSuffix "]"
   (name,) <$> decimalIndex digits
 

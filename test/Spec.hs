@@ -7,6 +7,7 @@ import Integration
 import Property.AdmittedCompositions
 import Property.OutputEquivalence
 import Property.Pretty
+import Property.RuntimeFrame
 import Property.Translation
 import RealWorld
 import System.IO (hSetEncoding)
@@ -101,6 +102,7 @@ tests =
       propertyTranslationTests,
       propertyOutputEquivalenceTests,
       admittedCompositionTests,
+      runtimeFramePropertyTests,
       goldenTests,
       integrationTests,
       realWorldTests

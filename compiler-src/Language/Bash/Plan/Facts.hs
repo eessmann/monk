@@ -30,5 +30,5 @@ writeDense (KnownLength size) offset
 
 -- | A join that loses a density proof retains the identity, preventing a later
 -- scalar operation from accidentally deleting an array tail.
-joinArrayShapes :: Map Text ArrayShape -> Map Text ArrayShape -> Map Text ArrayShape
+joinArrayShapes :: (Ord name) => Map name ArrayShape -> Map name ArrayShape -> Map name ArrayShape
 joinArrayShapes = M.mergeWithKey (\_ a b -> Just (if a == b then a else UnknownArray)) (M.map (const UnknownArray)) (M.map (const UnknownArray))

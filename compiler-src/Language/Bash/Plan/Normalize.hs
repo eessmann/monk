@@ -15,10 +15,12 @@ where
 
 import Control.Monad.State.Strict (get, gets)
 import Data.List.NonEmpty qualified as NE
+import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Effects (admitPipeline)
 import Language.Bash.Plan.Effects qualified as Effects
+import Language.Bash.Plan.Name (callNameText, sourceName, sourceNameText)
 import Language.Bash.Plan.Normalize.Commands qualified as Commands
 import Language.Bash.Plan.Normalize.Context
 import Language.Bash.Plan.Normalize.Control qualified as Control
@@ -77,6 +79,11 @@ normalizeParsed (ParsedInput compilation document origin parsed) = Control.withC
     (\message -> NormalizationFailed (diagnostic Nothing "caller-contract" message :| []))
     pure
     (validateCallerContract (callerContract cfg))
+  importedNames <-
+    either
+      (\message -> NormalizationFailed (diagnostic Nothing "caller-contract" message :| []))
+      (pure . S.fromList)
+      (traverse sourceName (M.keys (callerVariables (callerContract cfg))))
   root <- maybe (NormalizationFailed (diagnostic Nothing "parse-root" "Missing Bash parse root" :| [])) pure (prRoot parsed)
   let imports = callerContract cfg
       initial =
@@ -89,13 +96,14 @@ normalizeParsed (ParsedInput compilation document origin parsed) = Control.withC
               inputDocument = document,
               inputDocumentName = documentName parsed,
               inputFunctions = functionNames root,
-              inputReserved = sourceNames root <> contractNames imports
+              inputReserved = sourceNames root <> contractNames imports,
+              inputImports = importedNames
             }
   when
     (entryMode cfg == Sourceable && callerAmbientEffects imports /= NoRelevantAmbientEffects)
     (NormalizationFailed (diagnostic Nothing "caller-effects" "Sourceable execution requires explicit no-relevant-ambient-effects obligations" :| []))
   (statement, final) <- runStateT (normalizeStatement root) initial
-  pure (P.ownSourcePlan (P.sealSourcePlan compilation (P.entryBody entryRoot [statement]) (nReserved final)))
+  pure (P.ownSourcePlan (P.sealSourcePlan compilation (P.entryBody entryRoot [statement]) (nReserved final) importedNames))
 
 normalizeStatement :: Token -> Normalize scope (P.Statement scope)
 normalizeStatement token = do
@@ -168,6 +176,8 @@ normalizeCommand token assignments commands = case commands of
           modify' (recordExternalDispatch name)
         builtinCommand name arguments
   where
+    -- Builtins that the @builtin@ and @command@ prefixes may select.
+    dispatched name = name `elem` ["trap", "read", "wait", "eval", "local", "export", "cd", "pwd", "pushd", "popd"] || isJust (Commands.safeBuiltin name)
     builtinCommand name arguments = case name of
       "eval" -> Sources.normalizeEval normalizeStatement token arguments
       "read" -> Commands.normalizeRead normalizeChild token arguments
@@ -193,14 +203,14 @@ normalizeCommand token assignments commands = case commands of
       "." -> Sources.normalizeSourceCall normalizeStatement token arguments
       "builtin" -> case arguments of
         next : rest -> do
-          selected <- literalName token next
-          unless (selected `elem` ("trap" : "read" : "wait" : "eval" : "local" : "export" : "cd" : "pwd" : "pushd" : "popd" : Commands.safeBuiltins)) (reject token "builtin" "The selected builtin has no admitted operand semantics")
+          selected <- sourceNameText <$> literalName token next
+          unless (dispatched selected) (reject token "builtin" "The selected builtin has no admitted operand semantics")
           builtinCommand selected rest
         [] -> reject token "builtin" "Builtin requires a command operand"
       "command" -> case arguments of
         next : rest -> do
           selected <- Commands.resolveHead normalizeChild next
-          if selected `elem` ("trap" : "read" : "wait" : "eval" : "local" : "export" : "cd" : "pwd" : "pushd" : "popd" : Commands.safeBuiltins)
+          if dispatched selected
             then builtinCommand selected rest
             else do
               when (selected `elem` Commands.unsupportedBuiltins) (reject token "command-builtin" "This dispatched builtin has no admitted semantics")
@@ -211,9 +221,9 @@ normalizeCommand token assignments commands = case commands of
         when (name == "printf") (Commands.validatePrintf token arguments)
         cfg <- gets nConfig
         when
-          (entryMode cfg == Sourceable && name `notElem` Commands.safeBuiltins)
+          (entryMode cfg == Sourceable && isNothing (Commands.safeBuiltin name))
           (reject token "ambient-dispatch" "Sourceable external dispatch requires an explicit import")
-        P.Invoke (if name `elem` Commands.safeBuiltins then P.Builtin name else P.External name) <$> Expansion.normalizeConsumerWords normalizeChild name arguments
+        P.Invoke (maybe (P.External name) P.Builtin (Commands.safeBuiltin name)) <$> Expansion.normalizeConsumerWords normalizeChild name arguments
 
 normalizePrefixed :: Token -> [Token] -> [Token] -> Normalize scope (P.StatementNode scope)
 normalizePrefixed token assignments command = do
@@ -224,12 +234,15 @@ normalizePrefixed token assignments command = do
   invocation <- normalizeCommand token [] command
   makeInvocation <- case invocation of
     P.Invoke callTarget@(P.External _) wordsValue -> pure (\values -> P.PrefixedInvoke values callTarget wordsValue)
-    P.Invoke callTarget@(P.Builtin name) wordsValue | name `elem` Commands.safeBuiltins -> pure (\values -> P.PrefixedInvoke values callTarget wordsValue)
+    P.Invoke callTarget@(P.Builtin name) wordsValue | isJust (Commands.safeBuiltin (callNameText name)) -> pure (\values -> P.PrefixedInvoke values callTarget wordsValue)
     P.Read options target | all ifsAssignment assignments, not (targetIsIfs target) -> pure (\values -> P.PrefixedRead values options target)
     _ -> reject token "prefix-command" "Temporary bindings require ordinary calls or an IFS-only read prefix"
   before <- get
   names <- forM assignments $ \assignment -> case assignment of
-    T_Assignment _ Assign name [] _ -> checkedName assignment (toText name) >> rejectArrayScalar assignment (toText name) >> pure (toText name)
+    T_Assignment _ Assign spelling [] _ -> do
+      name <- checkedName assignment (toText spelling)
+      rejectArrayScalar assignment name
+      pure name
     _ -> reject token "prefix-assignment" "Temporary command bindings require replacing scalar assignments"
   let nameSet = S.fromList names
   values <- forM assignments $ \assignment -> do
@@ -240,7 +253,7 @@ normalizePrefixed token assignments command = do
         pure (storage, name, scalar)
       _ -> reject assignment "prefix-assignment" "Temporary command bindings require scalar values"
   let rhsWrites = foldMap (Effects.effectWrites . Effects.scalarEffects . (\(_, _, value) -> value)) values
-  modify' (leaveTemporaryBindings nameSet (not (S.null (rhsWrites `S.intersection` S.fromList resolutionVariables))) before)
+  modify' (leaveTemporaryBindings nameSet rhsWrites before)
   pure (makeInvocation values)
   where
     ifsAssignment (T_Assignment _ Assign "IFS" [] _) = True

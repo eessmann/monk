@@ -34,8 +34,9 @@ import GHC.Show (Show (showsPrec))
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Effects qualified as Effects
 import Language.Fish.DSL.Internal (Script (..))
+import Language.Fish.DSL.Name (identifierText)
 import Language.Fish.Translator.Context (Materialization (..), planDiagnostic)
-import Language.Fish.Translator.Frame (Frame)
+import Language.Fish.Translator.Frame (Frame, launchMetadata, sessionTransport)
 import Language.Fish.Translator.Statistics (materializationStatistics)
 import Monk.Compiler.Context
 import Monk.Runtime.NativeTarget (runtimeABI)
@@ -59,16 +60,16 @@ admissibleEffects (AdmissiblePlan _ effects) = effects
 -- exactly when its plan has the session effect.
 admitPlan :: P.OwnedPlan owner target entry provider Normalized -> Either (NonEmpty Diagnostic) (AdmissiblePlan owner target entry provider)
 admitPlan normalized = do
-  rejectWhen (reserves ["MONK_LAUNCH_ORIGINAL", "MONK_LAUNCH_WRAPPER"]) "launch-binding" "Source bindings may not overlap private standalone launch metadata"
+  rejectWhen (reserves launchMetadata) "launch-binding" "Source bindings may not overlap private standalone launch metadata"
   rejectWhen (sourceable && not (S.null (Effects.effectArrays effects))) "array-entry" "Owned arrays currently require standalone execution; caller contracts describe scalar bindings"
   rejectWhen (Effects.effectTraps effects && Effects.effectDirectory effects) "directory-trap-signal" "Directory operations combined with EXIT/ERR traps require shared stdio error-state ownership across signal callbacks"
   rejectWhen (sourceable && Effects.effectSession effects) "session-entry" "Session effects require standalone execution"
-  rejectWhen (Effects.effectSession effects && reserves ["MONK_SESSION_SOCKET", "MONK_SESSION_TOKEN", "MONK_SESSION_REPLY", "MONK_SESSION_FDS"]) "session-binding" "Source bindings may not overlap the private session transport"
+  rejectWhen (Effects.effectSession effects && reserves sessionTransport) "session-binding" "Source bindings may not overlap the private session transport"
   pure (AdmissiblePlan normalized effects)
   where
     effects = P.bodyEffects Effects.statementEffects (P.normalizedBody normalized)
     sourceable = entryMode (contextConfig (P.normalizedContext normalized)) == Sourceable
-    reserves = any (`S.member` P.normalizedReserved normalized)
+    reserves = any ((`S.member` P.normalizedReserved normalized) . identifierText)
 
 rejectWhen :: Bool -> Text -> Text -> Either (NonEmpty Diagnostic) ()
 rejectWhen violated code message = when violated (Left (planDiagnostic code message :| []))
@@ -95,7 +96,9 @@ instance Show (Artifact owner target entry provider phase) where
 
 -- | A complete draft: the entry, and everything its materialization
 -- accumulated. No path can state requirements of its own; the rank only orders
--- how they are reported, with ties in program order.
+-- how they are reported, with ties in program order. The types do not tie the
+-- entry or the state to the plan: "Monk.Compiler.Artifact" is the only caller,
+-- and materializes both from the plan it passes.
 draftArtifact :: (RuntimeProgram -> Int) -> AdmissiblePlan owner target entry provider -> Script -> Materialization scope -> Artifact owner target entry provider Draft
 draftArtifact rank admissible entry final =
   DraftArtifact

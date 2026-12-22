@@ -9,8 +9,11 @@ module Language.Fish.Translator.Primitive
     ExpansionMode (..),
     IntegerProgram (..),
     CaptureTransport (..),
+    PrimitiveRequirement (..),
     PrimitiveContract (..),
     KnownPrimitive (..),
+    PatternUse (..),
+    matchRequirement,
     primitiveFields,
     primitiveOpcode,
     primitiveCommand,
@@ -63,13 +66,19 @@ data CaptureTransport
   | -- | The three newline-delimited lines of an integer result packet.
     PacketLines
 
--- | What the generated Fish needs before it can run a request.
-data PrimitiveContract = MkPrimitiveContract
-  { contractOperation :: NativeOperation,
-    contractReason :: Text,
-    contractTransport :: CaptureTransport,
+-- | What the generated Fish needs before it can run a request, with the
+-- reasons it reports.
+data PrimitiveRequirement = MkPrimitiveRequirement
+  { requiredOperation :: NativeOperation,
+    requiredReason :: Text,
     -- | An additional recorded use of the transport's Fish feature.
-    contractTransportReason :: Maybe Text
+    requiredTransport :: Maybe Text
+  }
+
+-- | A request's requirement and how a consumer captures its fields.
+data PrimitiveContract = MkPrimitiveContract
+  { contractRequirement :: PrimitiveRequirement,
+    contractTransport :: CaptureTransport
   }
 
 -- | The operation index fixes the contract, so it is known while the operands
@@ -79,28 +88,40 @@ class KnownPrimitive (operation :: CliOpcode) where
   primitiveContract :: request (Primitive operation) -> PrimitiveContract
 
 instance KnownPrimitive CliSplit where
-  primitiveContract _ = MkPrimitiveContract NativeSplit "Bash IFS field splitting" NulBlock (Just "IFS field transport")
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativeSplit "Bash IFS field splitting" (Just "IFS field transport")) NulBlock
 
 instance KnownPrimitive CliArgv where
-  primitiveContract _ = MkPrimitiveContract NativeArgv "Quoted argument prefix and suffix cardinality" NulBlock (Just "Quoted argument field transport")
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativeArgv "Quoted argument prefix and suffix cardinality" (Just "Quoted argument field transport")) NulBlock
 
 instance KnownPrimitive CliBytesPlatform where
-  primitiveContract _ = MkPrimitiveContract NativePlatformBytes "Platform-dependent Bash ANSI quoted bytes" NulBlock Nothing
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativePlatformBytes "Platform-dependent Bash ANSI quoted bytes" Nothing) NulBlock
 
 instance KnownPrimitive CliExpansion where
-  primitiveContract _ = MkPrimitiveContract NativeExpansion "Composed quote-aware splitting and pathname expansion" NulBlock Nothing
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativeExpansion "Composed quote-aware splitting and pathname expansion" Nothing) NulBlock
 
 instance KnownPrimitive CliPattern where
-  primitiveContract _ = MkPrimitiveContract NativePattern "Bounded byte parameter operation" NulBlock (Just "Parameter byte transport")
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativePattern "Bounded byte parameter operation" (Just "Parameter byte transport")) NulBlock
 
 instance KnownPrimitive CliPatternParts where
-  primitiveContract _ = MkPrimitiveContract NativePatternParts "Quote-aware byte parameter pattern" NulBlock (Just "Parameter byte transport")
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativePatternParts "Quote-aware byte parameter pattern" (Just "Parameter byte transport")) NulBlock
 
 instance KnownPrimitive CliGlob where
-  primitiveContract _ = MkPrimitiveContract NativeGlob "Quote-aware pathname expansion" NulPipeline (Just "Pathname byte transport")
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativeGlob "Quote-aware pathname expansion" (Just "Pathname byte transport")) NulPipeline
 
 instance KnownPrimitive CliInteger where
-  primitiveContract _ = MkPrimitiveContract NativeInteger "Bash signed-64-bit integer primitives" PacketLines Nothing
+  primitiveContract _ = MkPrimitiveContract (MkPrimitiveRequirement NativeInteger "Bash signed-64-bit integer primitives" Nothing) PacketLines
+
+-- | Where a pattern match decides control flow.
+data PatternUse = CasePattern | ConditionPattern
+
+-- | A match shares its opcode with replacement, but its status is its result
+-- and nothing is captured. Its use fixes the reason it reports.
+matchRequirement :: PatternUse -> PrimitiveRequirement
+matchRequirement use = MkPrimitiveRequirement NativePattern reason Nothing
+  where
+    reason = case use of
+      CasePattern -> "Lazy quote-aware case pattern"
+      ConditionPattern -> "Quote-aware conditional byte pattern"
 
 primitiveOpcode :: Primitive operation -> CliOpcode
 primitiveOpcode = \case

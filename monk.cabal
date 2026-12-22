@@ -191,6 +191,7 @@ library monk-compiler
                      , Language.Bash.Plan.Effects
                      , Language.Bash.Plan.Facts
                      , Language.Bash.Plan.Identity
+                     , Language.Bash.Plan.Name
                      , Language.Bash.Plan.Normalize
                      , Language.Bash.Plan.Normalize.Commands
                      , Language.Bash.Plan.Normalize.Context
@@ -399,6 +400,7 @@ test-suite monk-test
                      , Unit.SourceResolution
                      , Unit.Translation
                      , Property.Pretty
+                     , Property.RuntimeFrame
                      , Property.AdmittedCompositions
                      , Property.Translation
                      , Property.OutputEquivalence

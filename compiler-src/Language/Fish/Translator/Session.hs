@@ -44,7 +44,7 @@ requestDefinition frame =
     client = nativeCall frame ThroughPath CliSessionClient [literalArg "--reply"]
     pipeline = Stmt (Pipeline (MkFishJobPipeline False [] input [PipeTo [] client]))
     arm bits = MkCaseItem (ExprLiteral (show bits) :| []) (Stmt (Begin (pipeline :| [ifStatements [testEquals (elementVar "pipestatus" (-1)) "0"] [] failure]) [DuplicateRedirect (fromIntegral (fd + 3)) (if fd == 0 then ReadFrom else WriteTo) (fromIntegral fd) | fd <- [0 .. 2], testBit bits fd]) :| [])
-    capture = ExprCommandSubst (builtin "string" [literalArg "split0", RedirectVal (FileRedirect 0 InputFile (scalarVar "MONK_SESSION_REPLY"))] :| [])
+    capture = ExprCommandSubst (builtin "string" [literalArg "split0", RedirectVal (FileRedirect 0 InputFile (scalarVar sessionReply))] :| [])
     body =
       [ probe,
         assign [SetLocal] (slot frame SlotSessionMask) (scalarVar "status"),

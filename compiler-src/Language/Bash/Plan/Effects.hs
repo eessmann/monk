@@ -41,6 +41,7 @@ import Language.Bash.Arithmetic.Plan qualified as A
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Directory qualified as Directory
+import Language.Bash.Plan.Name (SourceName, callNameText, sourceNameText)
 import Monk.Source.Location (SourceRange)
 
 -- | Capabilities are finite flags; binding and function identities remain
@@ -49,10 +50,10 @@ data Effect = ExternalEnvironment | MayEnableErrexit | Substitution | Pipefail |
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 data Effects = MkEffects
-  { effectReads :: Set Text,
-    effectWrites :: Set Text,
+  { effectReads :: Set SourceName,
+    effectWrites :: Set SourceName,
     effectFunctions :: Set Text,
-    effectArrays :: Set Text,
+    effectArrays :: Set SourceName,
     effectKinds :: Set Effect
   }
   deriving stock (Eq, Show)
@@ -122,18 +123,18 @@ nativeRegionStatement :: NativeRegionProof scope -> P.Statement scope
 nativeRegionStatement (NativeRegionProof statement _) = statement
 
 -- | Every scalar touched by the owned program, including function bodies.
-programVariables :: [P.Statement scope] -> Set Text
+programVariables :: [P.Statement scope] -> Set SourceName
 programVariables statements =
   let effects = foldMap statementEffects statements
    in effectReads effects <> effectWrites effects
 
-readName :: Text -> Effects
+readName :: SourceName -> Effects
 readName name = mempty {effectReads = S.singleton name}
 
-writeName :: Text -> Effects
+writeName :: SourceName -> Effects
 writeName name = mempty {effectWrites = S.singleton name}
 
-arrayName :: Text -> Effects
+arrayName :: SourceName -> Effects
 arrayName name = mempty {effectArrays = S.singleton name}
 
 statementEffects :: P.Statement scope -> Effects
@@ -144,7 +145,7 @@ statementEffects (P.Statement _ node) = case node of
   P.DeclarationCommand declarations -> foldMap declarationEffects declarations
   P.Invoke target wordsValue ->
     foldMap wordEffects wordsValue <> case target of
-      P.Function name -> mempty {effectFunctions = S.singleton name} <> effect MayEnableErrexit <> effect Output
+      P.Function name -> mempty {effectFunctions = S.singleton (callNameText name)} <> effect MayEnableErrexit <> effect Output
       P.Builtin name -> effectWhen (name `elem` ["printf", "echo"]) Output
       P.External _ -> effect ExternalEnvironment <> effect Output
   P.PrefixedInvoke assignments target values -> foldMap (\(_, name, scalar) -> writeName name <> scalarEffects scalar) assignments <> statementEffects (P.Statement Nothing (P.Invoke target values))
@@ -244,12 +245,12 @@ childEffects child =
   let nested = P.bodyEffects statementEffects (P.childBody child) <> foldMap (P.bodyEffects statementEffects) (P.childFunctions child)
    in mempty {effectReads = P.childVariables child, effectArrays = P.childArrays child, effectKinds = S.delete ExternalEnvironment (effectKinds nested)} <> effectWhen (P.childNeedsEnvironment child) ExternalEnvironment
 
-arithmeticEffects :: A.ArithmeticExpr -> Effects
+arithmeticEffects :: A.ArithmeticExpr SourceName -> Effects
 arithmeticEffects = \case
   A.ArithmeticLocated _ value -> arithmeticEffects value
   A.ArithmeticLiteral _ -> mempty
-  A.ArithmeticVariable "#" -> mempty
-  A.ArithmeticVariable name -> readName name
+  A.ArithmeticVariable A.ReadArgumentCount -> mempty
+  A.ArithmeticVariable (A.ReadBinding name) -> readName name
   A.ArithmeticUnary _ value -> arithmeticEffects value
   A.ArithmeticBinary _ left right -> arithmeticEffects left <> arithmeticEffects right
   A.ArithmeticAssign name operator value -> writeName name <> (if isJust operator then readName name else mempty) <> arithmeticEffects value
@@ -262,7 +263,7 @@ closeChildRegion range available body = do
   let initial = P.bodyEffects statementEffects body
   (functions, effects) <- close mempty initial (effectFunctions initial)
   let variables = effectReads effects <> effectWrites effects
-      unsupported = S.filter specialBinding variables
+      unsupported = S.filter specialBinding (S.map sourceNameText variables)
   unless (S.null unsupported) (Left ("Child snapshot cannot preserve target-special or Bash introspection bindings: " <> T.intercalate ", " (S.toAscList unsupported)))
   pure (P.MkChildRegion range body functions variables (effectArrays effects) (effectExternalEnvironment effects))
   where
@@ -312,7 +313,7 @@ writesBuiltin :: Map Text (P.ScopedBody Control.FunctionRootKind) -> P.Statement
 writesBuiltin functions (P.Statement _ node) = case node of
   P.Invoke (P.Builtin name) _ -> name `elem` ["printf", "echo"]
   P.PrefixedInvoke _ target values -> writesBuiltin functions (P.Statement Nothing (P.Invoke target values))
-  P.Invoke (P.Function name) _ -> maybe True (\body -> P.withScopedBody body (\_ -> any (writesBuiltin functions))) (M.lookup name functions)
+  P.Invoke (P.Function name) _ -> maybe True (\body -> P.withScopedBody body (\_ -> any (writesBuiltin functions))) (M.lookup (callNameText name) functions)
   P.Sequence body -> any (writesBuiltin functions) body
   P.Redirected _ statement -> writesBuiltin functions statement
   P.AssignmentCommand _ body -> any (writesBuiltin functions) body

@@ -39,15 +39,18 @@ instance IsString CommandName where
   fromString value = either error id (commandName (toText value))
 
 -- | A name in a compiler-owned namespace: an identifier that contains an
--- underscore. No Fish control word does, so the name is a variable and a
--- command name alike, and stays both under any extension.
+-- underscore and is not @_@ itself, the one Fish reserved word that has one.
+-- The name can therefore name a variable and a function alike, and so can any
+-- extension of it.
 newtype OwnedName = OwnedName Identifier
   deriving stock (Show, Eq, Ord)
 
 ownedName :: Text -> Either Text OwnedName
 ownedName value = do
   name <- identifier value
-  if T.any (== '_') value then Right (OwnedName name) else Left "A compiler-owned name must contain an underscore"
+  if T.any (== '_') value && value /= "_"
+    then Right (OwnedName name)
+    else Left "A compiler-owned name must contain an underscore and cannot be Fish's reserved _"
 
 ownedIdentifier :: OwnedName -> Identifier
 ownedIdentifier (OwnedName name) = name

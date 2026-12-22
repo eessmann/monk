@@ -143,7 +143,7 @@ materializeChild prefix child execution bindings arrays definitions body = do
             [ ifStatements
                 [testEquals (argument ordinal) "1"]
                 [ifStatements [testEquals (argument (ordinal + 1)) "1"] [restoreValue [SetGlobal, SetExport]] [restoreValue [SetGlobal, SetUnexport]]]
-                [builtin "set" [literalArg "--erase", nameArg name]]
+                [eraseVariable name]
             ]
        in (setup, map (SomeArgument . ScalarArgument . scalarVar) [present, exported, count, saved], restore)
     snapshotArray index name =
@@ -158,16 +158,16 @@ materializeChild prefix child execution bindings arrays definitions body = do
               assignList [SetLocal] saved (listVar name),
               assign [SetLocal] count (countOf saved)
             ]
-          addition amount = ExprQuotedCommandSubst (builtin "math" [arg (argument 2), literalArg "+", literalArg amount] NE.:| [])
-          restored = ExprVariable (VarIndex "argv" (IndexRange (Just (ExprNumLiteral 3)) (Just (ExprMath (scalarVar end NE.:| [])))))
+          addition amount = quotedCapture (builtin "math" [arg (argument 2), literalArg "+", literalArg amount])
+          restored = elementsBetween "argv" (ExprNumLiteral 3) (Just (ExprMath (scalarVar end NE.:| [])))
           restore =
             [ assign [SetGlobal] end (addition "2"),
               assign [SetGlobal] next (addition "3"),
               ifStatements
                 [testEquals (argument 1) "1"]
                 [ifStatements [testEquals (argument 2) "0"] [assignList [SetGlobal, SetUnexport, SetUnpath] name (ExprListLiteral [])] [assignList [SetGlobal, SetUnexport, SetUnpath] name restored]]
-                [builtin "set" [literalArg "--erase", nameArg name]],
-              assignList [] "argv" (ExprVariable (VarIndex "argv" (IndexRange (Just (ExprMath (scalarVar next NE.:| []))) Nothing)))
+                [eraseVariable name],
+              assignList [] "argv" (elementsBetween "argv" (ExprMath (scalarVar next NE.:| [])) Nothing)
             ]
        in (setup, [SomeArgument (ScalarArgument (scalarVar present)), SomeArgument (ScalarArgument (scalarVar count)), SomeArgument (ListArgument (listVar saved))], restore)
     argument = elementVar "argv"
@@ -209,9 +209,8 @@ materializeCapture prefix range invocation = do
       producer = transportCommand (invocationFrame invocation) (if invocationSupervised invocation then CliChildCaptureSession else CliChildCapture) warning (invocationFrames invocation) (invocationShadows invocation)
       capture = ExprCommandSubst (Stmt (Pipeline (MkFishJobPipeline False [] producer [PipeTo [] (builtin "string" [literalArg "split0"])])) NE.:| [])
       member = elementVar packet
-      validPacket = builtin "test" [arg (ExprCommandSubst (builtin "count" [arg (listVar packet)] NE.:| [])), literalArg "=", literalArg "3"]
       accepted = [assign [] status (member 2), assign [] result (member 3), assign [] failure (ExprLiteral "")]
-      check = ifStatements [validPacket] [ifStatements [testEquals (member 1) "ok"] accepted []] []
+      check = ifStatements [testCount packet 3] [ifStatements [testEquals (member 1) "ok"] accepted []] []
   pure
     MkChildCapture
       { captureStatements = childSnapshotPrelude invocation <> [assign [SetLocal] result (ExprLiteral ""), assign [SetLocal] status (ExprLiteral "125"), assign [SetLocal] failure (ExprLiteral "child-transport-failure"), assignList [SetLocal] packet (ExprListLiteral []), Stmt (Begin (assign [SetLocal] "fish_read_limit" (ExprLiteral "0") NE.:| [assignList [] packet capture]) []), check],

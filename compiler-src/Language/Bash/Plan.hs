@@ -21,6 +21,7 @@ module Language.Bash.Plan
     normalizedContext,
     normalizedBody,
     normalizedReserved,
+    normalizedImports,
     Statement (..),
     ScopedBody,
     scopedBody,
@@ -73,6 +74,7 @@ import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Directory (DirectoryFacts, DirectoryOperation)
 import Language.Bash.Plan.Facts (ArrayShape)
 import Language.Bash.Plan.Identity (DefinitionIdentity)
+import Language.Bash.Plan.Name (CallName, SourceName)
 import Language.Bash.Plan.Operator (NumericComparison, PatternTrim, Replacement)
 import Monk.Compiler.Context (Context, Entry, Phase (Normalized), contextConfig, withContext)
 import Monk.Compiler.Index
@@ -85,12 +87,14 @@ import Prelude hiding (Word)
 type role OwnedPlan nominal nominal nominal nominal nominal
 
 data OwnedPlan owner target entry provider (phase :: Phase) where
-  NormalizedPlan :: Context owner target entry provider -> EntryBody owner entry -> Set Text -> OwnedPlan owner target entry provider Normalized
+  NormalizedPlan :: Context owner target entry provider -> EntryBody owner entry -> Set Text -> Set SourceName -> OwnedPlan owner target entry provider Normalized
 
 data SourcePlan where
   SourcePlan :: OwnedPlan owner target entry provider Normalized -> SourcePlan
 
-sealSourcePlan :: Context owner target entry provider -> EntryBody owner entry -> Set Text -> OwnedPlan owner target entry provider Normalized
+-- | Seal a body with the names the whole program reserves and the caller
+-- variables its configuration imports.
+sealSourcePlan :: Context owner target entry provider -> EntryBody owner entry -> Set Text -> Set SourceName -> OwnedPlan owner target entry provider Normalized
 sealSourcePlan = NormalizedPlan
 
 ownSourcePlan :: OwnedPlan owner target entry provider Normalized -> SourcePlan
@@ -100,13 +104,17 @@ withSourcePlan :: SourcePlan -> (forall owner target entry provider. OwnedPlan o
 withSourcePlan (SourcePlan plan) consume = consume plan
 
 normalizedContext :: OwnedPlan owner target entry provider Normalized -> Context owner target entry provider
-normalizedContext (NormalizedPlan context _ _) = context
+normalizedContext (NormalizedPlan context _ _ _) = context
 
 normalizedBody :: OwnedPlan owner target entry provider Normalized -> ScopedBody EntryRootKind
-normalizedBody (NormalizedPlan _ (EntryBody body) _) = body
+normalizedBody (NormalizedPlan _ (EntryBody body) _ _) = body
 
 normalizedReserved :: OwnedPlan owner target entry provider Normalized -> Set Text
-normalizedReserved (NormalizedPlan _ _ reserved) = reserved
+normalizedReserved (NormalizedPlan _ _ reserved _) = reserved
+
+-- | The caller contract's variables, parsed when normalization accepted it.
+normalizedImports :: OwnedPlan owner target entry provider Normalized -> Set SourceName
+normalizedImports (NormalizedPlan _ _ _ imports) = imports
 
 sourcePlanConfig :: SourcePlan -> TranslateConfig
 sourcePlanConfig plan = withSourcePlan plan (contextConfig . normalizedContext)
@@ -117,7 +125,7 @@ rebindSourcePlan :: RuntimeSelection -> SourcePlan -> SourcePlan
 rebindSourcePlan provider plan = withSourcePlan plan $ \owned ->
   let config = (contextConfig (normalizedContext owned)) {translationRuntime = provider}
    in withContext config $ \context ->
-        ownSourcePlan (sealSourcePlan context (EntryBody (normalizedBody owned)) (normalizedReserved owned))
+        ownSourcePlan (sealSourcePlan context (EntryBody (normalizedBody owned)) (normalizedReserved owned) (normalizedImports owned))
 
 instance Show SourcePlan where
   showsPrec precedence plan = withSourcePlan plan $ \owned ->
@@ -209,12 +217,12 @@ data StatementNode scope
   | DeclarationCommand [Declaration]
   | Redirected [Redirection] (Statement scope)
   | Invoke CallTarget [Word]
-  | PrefixedInvoke [(Storage, Text, Scalar)] CallTarget [Word]
-  | Assign Storage Text Scalar
-  | AssignArray Storage Text [Word]
-  | AppendArray Storage Text [Word]
-  | AssignArrayElement Storage Text Int Scalar
-  | Erase Text
+  | PrefixedInvoke [(Storage, SourceName, Scalar)] CallTarget [Word]
+  | Assign Storage SourceName Scalar
+  | AssignArray Storage SourceName [Word]
+  | AppendArray Storage SourceName [Word]
+  | AssignArrayElement Storage SourceName Int Scalar
+  | Erase SourceName
   | SetArguments (SetArgumentsTarget scope) [Word]
   | DirectoryOperation DirectoryOperation
   | SetOption Option Bool
@@ -223,7 +231,7 @@ data StatementNode scope
   | Negate (Statement scope)
   | Conditional [Statement scope] [Statement scope] [Statement scope]
   | WhileLoop Bool WhileBody
-  | ForLoop Storage Text [Word] ForBody
+  | ForLoop Storage SourceName [Word] ForBody
   | ArithmeticFor (Statement scope) ArithmeticBody
   | ShiftArguments (ShiftTarget scope) Int
   | Case Scalar [CaseArm scope]
@@ -238,9 +246,9 @@ data StatementNode scope
   | Background ChildRegion
   | Wait [Word]
   | Read ReadOptions ReadTarget
-  | PrefixedRead [(Storage, Text, Scalar)] ReadOptions ReadTarget
+  | PrefixedRead [(Storage, SourceName, Scalar)] ReadOptions ReadTarget
   | SetTrap TrapKind (Maybe (ScopedBody HandlerRootKind))
-  | ArithmeticCommand ArithmeticSite ArithmeticExpr (Map Text Storage)
+  | ArithmeticCommand ArithmeticSite (ArithmeticExpr SourceName) (Map SourceName Storage)
   | Return (ReturnTarget scope) (Maybe Scalar)
   | Exit (Maybe Scalar)
   | Break (LoopTarget scope)
@@ -253,8 +261,8 @@ instance Eq (StatementNode scope) where
   left == right = sameStatement (Statement Nothing left) (Statement Nothing right)
 
 data Declaration
-  = DeclareLocal Bool Text (Maybe Scalar)
-  | DeclareExport Storage Text (Maybe Scalar)
+  = DeclareLocal Bool SourceName (Maybe Scalar)
+  | DeclareExport Storage SourceName (Maybe Scalar)
   deriving stock (Show, Eq)
 
 data Redirection
@@ -282,7 +290,7 @@ data ReadOptions = ReadOptions
   }
   deriving stock (Show, Eq)
 
-data ReadTarget = ReadReply Storage | ReadScalars [(Storage, Text)] | ReadArray Storage Text
+data ReadTarget = ReadReply Storage | ReadScalars [(Storage, SourceName)] | ReadArray Storage SourceName
   deriving stock (Show, Eq)
 
 data Storage = Global | Visible | Local | CallerGlobal BindingExport | CallerVisible BindingExport
@@ -291,7 +299,7 @@ data Storage = Global | Visible | Local | CallerGlobal BindingExport | CallerVis
 data Option = Errexit | Pipefail
   deriving stock (Show, Eq)
 
-data CallTarget = Builtin Text | External Text | Function Text
+data CallTarget = Builtin CallName | External Text | Function CallName
   deriving stock (Show, Eq)
 
 -- | Existential cardinality is retained with its witness until field lowering.
@@ -320,7 +328,7 @@ pattern PathnameFields value = MkWord SFieldSequence (PathnameFieldValues value)
 pattern QuotedArguments :: Scalar -> Scalar -> Bool -> Word
 pattern QuotedArguments before after force = MkWord SFieldSequence (QuotedArgumentValues before after force)
 
-pattern QuotedArray :: Text -> Scalar -> Scalar -> Bool -> Word
+pattern QuotedArray :: SourceName -> Scalar -> Scalar -> Bool -> Word
 pattern QuotedArray name before after force = MkWord SFieldSequence (QuotedArrayValues name before after force)
 
 pattern ExpandedWord :: [ExpansionPart] -> Word
@@ -350,9 +358,9 @@ type role Value nominal nominal
 
 data Value (domain :: Domain) (cardinality :: Cardinality) where
   Literal :: Text -> Scalar
-  Variable :: Text -> Scalar
-  ArrayElement :: Text -> Int -> Scalar
-  ArrayLength :: Text -> Scalar
+  Variable :: SourceName -> Scalar
+  ArrayElement :: SourceName -> Int -> Scalar
+  ArrayLength :: SourceName -> Scalar
   Positional :: Int -> Scalar
   PositionalDefault :: Int -> Bool -> Scalar -> Scalar
   PositionalAlternate :: Int -> Bool -> Scalar -> Scalar
@@ -362,19 +370,19 @@ data Value (domain :: Domain) (cardinality :: Cardinality) where
   Concat :: [Scalar] -> Scalar
   Substitute :: ChildRegion -> Scalar
   ProcessSubstitution :: ProcessDirection -> ChildRegion -> Scalar
-  DefaultValue :: Storage -> Text -> Bool -> Bool -> Scalar -> Scalar
-  AlternateValue :: Text -> Bool -> Scalar -> Scalar
+  DefaultValue :: Storage -> SourceName -> Bool -> Bool -> Scalar -> Scalar
+  AlternateValue :: SourceName -> Bool -> Scalar -> Scalar
   ParameterTransform :: Replacement -> Scalar -> Text -> Text -> Scalar
   ParameterPatternTransform :: PatternTrim -> Scalar -> Pattern -> Scalar
-  AppendValue :: Text -> Scalar -> Scalar
+  AppendValue :: SourceName -> Scalar -> Scalar
   ByteLiteral :: ByteString -> Scalar
   PlatformBytes :: ByteString -> ByteString -> Scalar
-  ArithmeticValue :: ArithmeticSite -> ArithmeticExpr -> Map Text Storage -> Scalar
+  ArithmeticValue :: ArithmeticSite -> ArithmeticExpr SourceName -> Map SourceName Storage -> Scalar
   ScalarField :: Scalar -> Value Fields ExactlyOne
   SplitFieldValues :: Scalar -> Value Fields FieldSequence
   PathnameFieldValues :: Pattern -> Value Fields FieldSequence
   QuotedArgumentValues :: Scalar -> Scalar -> Bool -> Value Fields FieldSequence
-  QuotedArrayValues :: Text -> Scalar -> Scalar -> Bool -> Value Fields FieldSequence
+  QuotedArrayValues :: SourceName -> Scalar -> Scalar -> Bool -> Value Fields FieldSequence
   ExpandedFieldValues :: [ExpansionPart] -> Value Fields FieldSequence
 
 deriving stock instance Show (Value domain cardinality)
@@ -396,8 +404,8 @@ data ChildRegion = MkChildRegion
   { childRange :: Maybe SourceRange,
     childBody :: ScopedBody ChildRootKind,
     childFunctions :: Map Text (ScopedBody FunctionRootKind),
-    childVariables :: Set Text,
-    childArrays :: Set Text,
+    childVariables :: Set SourceName,
+    childArrays :: Set SourceName,
     childNeedsEnvironment :: Bool
   }
   deriving stock (Show, Eq)
@@ -422,11 +430,11 @@ data SourceRequest = SourceRequest
 
 data SourceEntryContext = SourceEntryContext
   { sourceEntryDefinitions :: Map Text DefinitionIdentity,
-    sourceEntryVariables :: Set Text,
-    sourceEntryConstants :: Map Text Text,
-    sourceEntryArrays :: Map Text ArrayShape,
-    sourceEntryLocals :: Set Text,
-    sourceEntryNumericVariables :: Set Text,
+    sourceEntryVariables :: Set SourceName,
+    sourceEntryConstants :: Map SourceName Text,
+    sourceEntryArrays :: Map SourceName ArrayShape,
+    sourceEntryLocals :: Set SourceName,
+    sourceEntryNumericVariables :: Set SourceName,
     sourceEntryDirectoryFacts :: DirectoryFacts
   }
   deriving stock (Show, Eq, Ord)

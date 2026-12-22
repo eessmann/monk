@@ -196,13 +196,22 @@ The chosen dependency exception and public API changes are described in the
 ## Concrete implementation owners
 
 `Language.Bash.Plan.Normalize` owns syntax/context admission. Its `State`
-module owns the flow facts: an opaque normalization that pairs the read-only
-context with the finite facts and the separate source-suspension discoveries.
+module owns the flow facts, in an opaque normalization with four parts. The
+context is the configuration and the caller's variables; no transition can reach
+it. The place is where the current statement stands: its document, control
+scope, line and open descriptors. It follows the syntax, so leaving a body
+restores it and branches never join it. The other two are the finite facts and
+the source-suspension discoveries.
 Callers read it through queries and change it only through named transitions:
 assign, unset or forget bindings, invalidate after a function call or ERR
 callback, enter and leave a body of a given kind, record descriptor and
 directory operations, select a branch outcome and join. The pure array-shape
 algebra stays in `Language.Bash.Plan.Facts`.
+
+A binding, function or builtin name is parsed once, where normalization first
+reads it: `Language.Bash.Plan.Name` gives the plan, its effects and the flow
+facts a refined name instead of text. The caller contract's variables are parsed
+when the contract is accepted and travel with the sealed plan.
 
 The main normalizer dispatches each statement to the module that owns its
 concept:
@@ -225,8 +234,10 @@ facts, so a call can read its function's facts after its argument words.
 Scope-indexed statements retain loop, return and argv witnesses; body kinds
 distinguish functions, sources, children and callbacks. Entry bodies
 additionally retain the exact compilation owner and entry contract. Every
-transition opens a fresh flow world, and dense-array updates prove and apply
-their shape transition in the current world after normalizing the operand.
+transition opens a fresh flow world. One transition proves and applies a
+dense-array write in the current world, after the operand is normalized. It takes
+the requested write and returns the new flow or the reason it is unproved; the
+proof itself never leaves the module.
 
 `Language.Bash.Plan.Effects` folds that same semantic plan to close child
 captures and finite function dependencies; it does not walk ShellCheck again.
@@ -242,8 +253,10 @@ admitted artifact. Only this module constructs either witness, and it is private
 to the compiler library.
 `Monk.Compiler.Artifact` materializes an admissible plan into a draft. The
 native fast path and the general path accumulate requirements in the same
-materialization state, and a draft takes them only from that state, so a caller
-cannot pair unrelated Fish or requirements with a plan. Under
+materialization state, and a draft takes them only from that state, so neither
+path can state requirements of its own. The types do not prove that the script and
+the state came from the admitted plan. `Artifact` is the only module that can
+build a draft, and it derives both from the plan it passes. Under
 `Language.Fish.Translator`, `Materialize` is the statement walker. It owns
 branches, loops, pipelines, input reads, function and source bodies and the
 closure of a child region, and orders each statement's operands, status capture
@@ -277,24 +290,32 @@ The walkers share these foundations:
   and the loop stack. `Region` and opaque `Emission` keep operand definitions
   attached to their consumer.
 - `Frame` owns the runtime frame: the reserved prefix is parsed once into a
-  frame, and every compiler-owned runtime name is a closed slot role whose
-  identifier follows from it. The frame derives the global slots a plan's
-  effects initialise and the slots a child snapshot carries, which cover every
-  initialised slot. It also owns the one `--abi` native call form and the
-  inverse recogniser that translation statistics use.
+  frame, and every compiler-owned runtime variable is a closed slot role whose
+  identifier follows from it. One total function assigns each slot a lifetime,
+  and the sets that a standalone program, a sourceable frame, a trap
+  definition and a child snapshot handle all derive from it, so a new slot does
+  not compile until it is classified. A child snapshot covers every initialised
+  slot except trap state: a Bash child does not inherit its parent's handlers,
+  so each child initialises those slots again. The frame also owns the one
+  `--abi` native call form and the inverse recogniser that translation
+  statistics use.
 - `Statement` is the only construction kit for compiler-owned Fish: commands,
   assignments, variable references, conditions and bodies. It takes
-  identifiers, slots and command names, never raw name text. Source binding and
-  command names are parsed when they enter materialization, and temporaries
-  extend the frame's owned prefix, so later construction cannot meet an invalid
-  name. An architecture test rejects a second helper or `if` shape elsewhere.
+  identifiers, slots and command names, never raw name text. The plan carries
+  binding, function and builtin names that normalization already parsed, and
+  temporaries extend the frame's owned prefix, so materialization cannot meet an
+  invalid name and has no diagnostic for one. An architecture test rejects any
+  other materializer or admission module that spells a form the kit owns: a kit
+  helper's name, a conditional, a variable reference, a decorated command, or a
+  `set` or `count` call.
 - `NativeInvocation` turns a primitive or arithmetic request into a value
   emission. The request's opcode index fixes its native capability, requirement
   reasons and capture transport. An arithmetic evaluation carries the statements
   that follow a failure; the error check and source diagnostic are emitted with
-  it. A numeric comparison has no failure path: its operands are proven
+  it. A numeric comparison has no diagnostic: its operands are proven
   integers, and a failing `$((…))` operand reports its own error before the
-  comparison.
+  comparison. A failure of the native helper itself is dropped there and leaves
+  status 2.
 - `HelperRegistry` interns equal helper definitions deterministically and
   rejects conflicting definitions of one name.
 

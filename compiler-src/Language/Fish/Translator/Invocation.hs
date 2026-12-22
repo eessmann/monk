@@ -8,6 +8,7 @@ module Language.Fish.Translator.Invocation (materializeInvokeWords, materializeP
 import Control.Monad.State.Strict (gets)
 import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
+import Language.Bash.Plan.Name (SourceName, callCommand, callNameText)
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Context
@@ -26,7 +27,7 @@ import Monk.Translation.Types
 import Prelude hiding (gets)
 
 -- | An invocation with temporary bindings, which its argument words do not see.
-materializePrefixedInvoke :: Words.ChildMaterializer scope -> Bool -> [(P.Storage, Text, P.Scalar)] -> P.CallTarget -> [P.Word] -> Materialize scope (Emission [FishStatement])
+materializePrefixedInvoke :: Words.ChildMaterializer scope -> Bool -> [(P.Storage, SourceName, P.Scalar)] -> P.CallTarget -> [P.Word] -> Materialize scope (Emission [FishStatement])
 materializePrefixedInvoke child suppressed assignments target wordsValue = do
   arguments <- Words.materializeWords child wordsValue
   frame <- gets materialFrame
@@ -34,7 +35,7 @@ materializePrefixedInvoke child suppressed assignments target wordsValue = do
     value <- Words.materializeScalar child scalar
     actual <- bindingName name
     saved <- fresh "prefix_value"
-    let installValue operand = [assign [SetLocal, SetExport, SetUnpath] actual operand, assign [SetLocal] (slot frame (SlotBindingExport actual)) (ExprLiteral "--export"), assignList [SetLocal] (slot frame (SlotBindingEnvironment actual)) (ExprListLiteral [])]
+    let installValue operand = [assign [SetLocal, SetExport, SetUnpath] actual operand, assign [SetLocal] (markerName frame ExportMarker actual) (ExprLiteral "--export"), assignList [SetLocal] (markerName frame EnvironmentMarker actual) (ExprListLiteral [])]
     pure (assign [SetLocal] saved (ExprLiteral ""), fmap (\expression -> installValue expression <> [assign [] saved (scalarVar actual)]) value, installValue (scalarVar saved))
   body <- lowerInvocation suppressed target
   let declarations = [declaration | (declaration, _, _) <- frozen]
@@ -80,19 +81,18 @@ lowerInvocation suppressed target = do
     P.Function name -> do
       suppression <- runtimeSlot SlotSuppress
       saved <- fresh "caller_suppression"
-      command <- checkedCommand name
       pure $ \fields ->
-        let call = callFunction command (map argumentExpression fields)
+        let call = callFunction (callCommand name) (map argumentExpression fields)
          in ( [assign [SetLocal] saved (scalarVar suppression)]
                 <> [assign [] suppression (ExprLiteral "1") | suppressed]
                 <> [call, capture, assign [] suppression (scalarVar saved)]
                 <> guardStatements
             )
     P.Builtin name | name `elem` ["printf", "echo"] -> do
-      writer <- directWriter name
+      writer <- directWriter (callNameText name)
       pure (\fields -> [writer fields, capture] <> guardStatements)
     P.Builtin name -> do
-      command <- if name == ":" then pure "true" else checkedCommand name
+      let command = if name == ":" then "true" else callCommand name
       pure (\fields -> [builtin command (map argumentExpression fields), capture] <> guardStatements)
     P.External name -> do
       needProgram (RequiresCommand name) "Explicit external command dispatch"

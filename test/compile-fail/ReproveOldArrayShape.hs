@@ -1,8 +1,10 @@
 module ReproveOldArrayShape where
 
 import Language.Bash.Plan.Facts (ArrayShape)
-import Language.Bash.Plan.Normalize.State (DenseProof, FlowFacts, lookupDense)
+import Language.Bash.Plan.Name (SourceName)
+import Language.Bash.Plan.Normalize.State (DenseFailure, Normalization, updateDense)
 
--- An arbitrary old unindexed shape cannot mint a proof in the current world.
-invalid :: FlowFacts world -> ArrayShape -> Maybe (DenseProof world)
-invalid = lookupDense
+-- An array shape read earlier is not a write, so a caller cannot use one to
+-- establish density in the current world.
+invalid :: SourceName -> ArrayShape -> Normalization scope -> Either DenseFailure (Normalization scope)
+invalid = updateDense

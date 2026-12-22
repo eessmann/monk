@@ -26,6 +26,7 @@ import Data.Text qualified as T
 import Language.Bash.Arithmetic.Plan qualified as A
 import Language.Bash.Arithmetic.Source qualified as ArithmeticSource
 import Language.Bash.Plan qualified as P
+import Language.Bash.Plan.Name (SourceName, sourceName)
 import Language.Bash.Plan.Normalize.Context
 import Language.Bash.Plan.Normalize.Literal
 import Language.Bash.Plan.Normalize.State
@@ -149,7 +150,7 @@ wordPieces child = \case
   where
     quotedPiece (T_DollarBraced _ _ inner) | parameterText inner == Just "@" = pure [ArgvPiece]
     quotedPiece token@(T_DollarBraced _ _ inner)
-      | Just name <- parameterText inner >>= T.stripSuffix "[@]", validName name = arrayReadable token name >> pure [ArrayPiece name]
+      | Just name <- parameterText inner >>= T.stripSuffix "[@]" >>= rightToMaybe . sourceName = readableArray token name >> pure [ArrayPiece name]
     quotedPiece token = (: []) . ScalarPiece False <$> normalizeScalarIn child True token
 
 normalizeScalar :: ChildNormalizer scope -> Token -> Normalize scope P.Scalar
@@ -184,23 +185,28 @@ normalizeParameter child quoted token inner = case parameterText inner of
   Just "!" -> requireSession token >> pure P.LastBackgroundPid
   Just "#" -> pure P.ArgumentCount
   Just name | Just index <- positional name -> pure (P.Positional index)
-  Just name | validName name -> do
-    checkedName token name
+  Just spelling | Right name <- sourceName spelling -> do
+    admitName token name
     readBinding token name
     array <- gets (`isArray` name)
     if array then arrayReadable token name >> pure (P.ArrayElement name 0) else pure (P.Variable name)
-  Just spelling | Just name <- T.stripPrefix "#" spelling >>= T.stripSuffix "[@]", validName name -> arrayReadable token name >> pure (P.ArrayLength name)
+  Just spelling | Just name <- T.stripPrefix "#" spelling >>= T.stripSuffix "[@]" >>= rightToMaybe . sourceName -> readableArray token name >> pure (P.ArrayLength name)
   Just spelling | Just (name, index) <- indexedParameter spelling -> do
-    arrayReadable token name
+    readableArray token name
     pure (P.ArrayElement name index)
   _ -> do
-    (name, suffix, remaining) <- case inner of
+    (spelling, suffix, remaining) <- case inner of
       T_NormalWord _ (T_Literal _ leading : rest) -> let (name, suffix) = T.span (\c -> isAlphaNum c || c == '_') (toText leading) in pure (name, suffix, rest)
       T_Literal _ leading -> let (name, suffix) = T.span (\c -> isAlphaNum c || c == '_') (toText leading) in pure (name, suffix, [])
       _ -> reject token "parameter" "Parameter operation needs a literal scalar name and operator"
-    rejectArrayScalar token name
-    let target = maybe (P.Variable name) P.Positional (positional name)
-    unless (isJust (positional name)) (checkedName token name >> readBinding token name)
+    operand <- case positional spelling of
+      Just index -> pure (PositionalOperand index)
+      Nothing -> do
+        name <- checkedName token spelling
+        rejectArrayScalar token name
+        readBinding token name
+        pure (BindingOperand name)
+    let target = case operand of PositionalOperand index -> P.Positional index; BindingOperand name -> P.Variable name
     case asum [(operator,) <$> T.stripPrefix operator suffix | operator <- [":=", ":-", ":+", "=", "-", "+"]] of
       Just (operator, literalPrefix) -> do
         before <- get
@@ -210,16 +216,16 @@ normalizeParameter child quoted token inner = case parameterText inner of
         let nullSensitive = T.isPrefixOf ":" operator
             assigning = T.isSuffixOf "=" operator
             alternate = T.isSuffixOf "+" operator
-        case positional name of
-          Just index -> do
+        case operand of
+          PositionalOperand index -> do
             when assigning (reject token "positional-modifier" "Positional assignment cannot modify an ordinary scalar binding")
             pure ((if alternate then P.PositionalAlternate else P.PositionalDefault) index nullSensitive alternative)
-          Nothing -> do
+          BindingOperand name -> do
             when assigning (modify' (assign (AssignScalar OrdinaryBinding name (ScalarFact Nothing False))))
             storage <- if assigning then storageFor token False name else pure P.Visible
             pure (if alternate then P.AlternateValue name nullSensitive alternative else P.DefaultValue storage name nullSensitive assigning alternative)
       Nothing ->
-        case asum [(operation,) <$> T.stripPrefix spelling suffix | (spelling, operation) <- [("##", Operator.PrefixLong), ("#", Operator.PrefixShort), ("%%", Operator.SuffixLong), ("%", Operator.SuffixShort)]] of
+        case asum [(operation,) <$> T.stripPrefix operator suffix | (operator, operation) <- [("##", Operator.PrefixLong), ("#", Operator.PrefixShort), ("%%", Operator.SuffixLong), ("%", Operator.SuffixShort)]] of
           Just (operation, literalPrefix) -> P.ParameterPatternTransform operation target <$> normalizeTrimPattern child token literalPrefix remaining
           Nothing -> do
             literalTail <- maybe (reject token "parameter-pattern" "Parameter replacements must be literal") (pure . mconcat) (traverse parameterText remaining)
@@ -235,6 +241,13 @@ normalizeParameter child quoted token inner = case parameterText inner of
     positional :: Text -> Maybe Int
     positional name | T.all isDigit name, not (T.null name), Just index <- readMaybe (toString name), index > 0 = Just index
     positional _ = Nothing
+
+-- | The parameter that a @${...}@ operator applies to.
+data ParameterOperand = PositionalOperand Int | BindingOperand SourceName
+
+-- | An array use names a binding that must be admitted before its shape counts.
+readableArray :: Token -> SourceName -> Normalize scope ()
+readableArray token name = admitName token name >> arrayReadable token name
 
 -- Parameter trim syntax keeps source backslashes in literal AST fragments.
 -- The runtime pattern tokenizer consumes them once; quotes instead protect the
@@ -298,7 +311,7 @@ normalizePattern child token = P.MkPattern <$> patternParts token
     simpleBinding before name = maybe False simplePattern (knownConstant before name) || isNumeric before name
     simplePattern = not . T.any (`elem` ("[\\" :: String))
 
-data Piece = ScalarPiece Bool P.Scalar | ArgvPiece | ArrayPiece Text | GlobPiece Text
+data Piece = ScalarPiece Bool P.Scalar | ArgvPiece | ArrayPiece SourceName | GlobPiece Text
 
 processToken :: Token -> Maybe Token
 processToken value@T_ProcSub {} = Just value
@@ -307,12 +320,12 @@ processToken _ = Nothing
 
 -- Arithmetic operands are literals and proved numeric bindings, so evaluation
 -- order and write facts are settled here without re-entering statements.
-normalizeArithmetic :: Token -> Normalize scope (ArithmeticSource.ArithmeticSite, A.ArithmeticExpr, M.Map Text P.Storage)
+normalizeArithmetic :: Token -> Normalize scope (ArithmeticSource.ArithmeticSite, A.ArithmeticExpr SourceName, M.Map SourceName P.Storage)
 normalizeArithmetic token = do
   (value, _, _) <- normalizeArithmeticRegion token
   pure value
 
-normalizeArithmeticRegion :: Token -> Normalize scope ((ArithmeticSource.ArithmeticSite, A.ArithmeticExpr, M.Map Text P.Storage), Normalization scope, Bool)
+normalizeArithmeticRegion :: Token -> Normalize scope ((ArithmeticSource.ArithmeticSite, A.ArithmeticExpr SourceName, M.Map SourceName P.Storage), Normalization scope, Bool)
 normalizeArithmeticRegion token = do
   expression <- either (reject token "arithmetic-shape") pure (A.normalizeArithmetic token)
   source <- gets nDocument >>= maybe (reject token "arithmetic-source" "Exact arithmetic errors require the immutable original source document") pure
@@ -355,7 +368,7 @@ normalizeArithmeticRegion token = do
     -- Source validation and error origins use the original operation tree.
     freezeConstants constants = \case
       A.ArithmeticLocated location inner -> A.ArithmeticLocated location (freezeConstants constants inner)
-      original@(A.ArithmeticVariable name) -> maybe original A.ArithmeticLiteral (constants name >>= rightToMaybe . Integer.parseNumber . encodeUtf8)
+      original@(A.ArithmeticVariable (A.ReadBinding name)) -> maybe original A.ArithmeticLiteral (constants name >>= rightToMaybe . Integer.parseNumber . encodeUtf8)
       A.ArithmeticUnary operator inner -> A.ArithmeticUnary operator (freezeConstants constants inner)
       A.ArithmeticBinary operator left right -> A.ArithmeticBinary operator (freezeConstants constants left) (freezeConstants constants right)
       A.ArithmeticAssign name operator right -> A.ArithmeticAssign name operator (freezeConstants constants right)
@@ -366,15 +379,16 @@ normalizeArithmeticRegion token = do
       rejectArrayScalar token name
       readBinding token name
       known <- gets (`isNumeric` name)
-      unless (name == "#" || known) (reject token "arithmetic-binding" "Arithmetic variable values must be proven numeric, not runtime expression strings")
+      unless known (reject token "arithmetic-binding" "Arithmetic variable values must be proven numeric, not runtime expression strings")
     written name = do
-      checkedName token name
+      admitName token name
       rejectArrayScalar token name
       modify' (assign (AssignScalar OrdinaryBinding name (ScalarFact Nothing True)))
     validate = \case
       A.ArithmeticLocated _ expression -> validate expression
       A.ArithmeticLiteral _ -> pure ()
-      A.ArithmeticVariable name -> readNumeric name
+      A.ArithmeticVariable A.ReadArgumentCount -> pure ()
+      A.ArithmeticVariable (A.ReadBinding name) -> readNumeric name
       A.ArithmeticUnary _ expression -> validate expression
       A.ArithmeticBinary operator left right -> do
         validate left

@@ -147,7 +147,7 @@ negativeCases =
   ]
 
 internalNegativeCases :: [Text]
-internalNegativeCases = ["PipelineBackgroundField", "RawVariableIdentifier", "RawSetIdentifier", "RawFunctionParameter", "CoerceIdentifier", "CrossOwnerEntryBody", "UnownedEntryBody", "WrongFunctionBody", "LoopAsFunctionRoot", "CoerceBodyKind", "IncompleteIntegerRequest", "UnownedArtifactPayload", "UnadmittedPlanMaterialization", "IncompletePrimitive", "PrimitiveScalarArgument", "CoercePrimitive", "CrossRegionScalar", "CoerceRegionScalar", "CrossLoopBodyTarget", "CrossScopeLoopTarget", "CrossScopeReturnTarget", "CrossScopeArgumentsTarget", "CoerceControlScope", "IncompleteSessionRequest", "SessionReplyCardinality", "CoerceSessionRequest", "CoerceEmission", "CoerceWorld", "CoerceDenseProof", "CoerceDenseUpdate", "CrossWorldDenseProof", "StaleDenseUpdate", "ReproveOldArrayShape", "DraftArtifactInspection", "CrossOwnerView", "UnquotedExecutable", "CoerceOwnedPlan", "CoerceArtifactPhase", "CoerceProvider", "UnownedLoopExit", "UnprovedNativeStatement", "SessionNativeCapability"]
+internalNegativeCases = ["PipelineBackgroundField", "RawVariableIdentifier", "RawSetIdentifier", "RawFunctionParameter", "CoerceIdentifier", "CrossOwnerEntryBody", "UnownedEntryBody", "WrongFunctionBody", "LoopAsFunctionRoot", "CoerceBodyKind", "IncompleteIntegerRequest", "UnownedArtifactPayload", "ForgeArtifact", "UnadmittedPlanMaterialization", "IncompletePrimitive", "PrimitiveScalarArgument", "CoercePrimitive", "CrossRegionScalar", "CoerceRegionScalar", "CrossLoopBodyTarget", "CrossScopeLoopTarget", "CrossScopeReturnTarget", "CrossScopeArgumentsTarget", "CoerceControlScope", "IncompleteSessionRequest", "SessionReplyCardinality", "CoerceSessionRequest", "CoerceEmission", "CoerceWorld", "PrivateDenseEvidence", "TransplantFlowFacts", "ReproveOldArrayShape", "DraftArtifactInspection", "CrossOwnerView", "UnquotedExecutable", "CoerceOwnedPlan", "CoerceArtifactPhase", "CoerceProvider", "UnownedLoopExit", "UnprovedNativeStatement", "SessionNativeCapability"]
 
 isPositive :: Text -> Bool
 isPositive name = name `elem` ["Positive", "InternalPositive", "PublicationPositive"]
@@ -181,7 +181,8 @@ matchesCase name raw = case name of
   "SubstitutionExecutable" -> mismatch "executable"
   "CoerceCommandName" -> mismatch "coerce"
   "RawCommandName" -> mismatch "commandname"
-  "UnownedArtifactPayload" -> orderedWithin "does not export" "draftartifact" 30 diagnostics
+  "UnownedArtifactPayload" -> hidden "Monk.Compiler.Admission"
+  "ForgeArtifact" -> forge "DraftArtifact" && forge "AdmittedArtifact"
   "UnadmittedPlanMaterialization" -> mismatch "admissibleplan"
   "RawVariableIdentifier" -> mismatch "varscalar"
   "RawSetIdentifier" -> mismatch "set"
@@ -208,11 +209,9 @@ matchesCase name raw = case name of
   "CrossScopeArgumentsTarget" -> mismatch "consumesetarguments"
   "CoerceControlScope" -> mismatch "coerce"
   "CoerceWorld" -> mismatch "coerce"
-  "CoerceDenseProof" -> mismatch "coerce"
-  "CoerceDenseUpdate" -> mismatch "coerce"
-  "StaleDenseUpdate" -> mismatch "denseupdate"
-  "ReproveOldArrayShape" -> mismatch "lookupdense"
-  "CrossWorldDenseProof" -> mismatch "writedenseat"
+  "PrivateDenseEvidence" -> all (\symbol -> orderedWithin "does not export" symbol 30 diagnostics) ["denseproof", "denseupdate"]
+  "TransplantFlowFacts" -> orderedWithin "illegal term-level use of the type constructor" "normalization" 5 diagnostics
+  "ReproveOldArrayShape" -> mismatch "densewrite"
   "DraftArtifactInspection" -> mismatch "artifactentry"
   "CrossOwnerView" -> mismatch "coerce"
   "UnquotedExecutable" -> mismatch "executable"

@@ -28,11 +28,12 @@ module Language.Fish.Translator.Session.Request
   )
 where
 
+import Language.Bash.Plan.Name (SourceName)
 import Language.Fish.DSL.Argument
-import Language.Fish.DSL.Internal (FishExpr (..), FishIndex (..), FishType (..), FishVarRef (..), Identifier, Script, identifierText)
+import Language.Fish.DSL.Internal (FishExpr (..), FishType (..), Identifier, Script)
 import Language.Fish.Translator.Emission (Emission, emit)
-import Language.Fish.Translator.Frame (Frame, Slot (SlotLastPid, SlotSessionEndpoint, SlotSessionFields), slot)
-import Language.Fish.Translator.Statement (arg, builtin)
+import Language.Fish.Translator.Frame (Frame, Slot (SlotLastPid, SlotSessionEndpoint, SlotSessionFields), slot, slotValue)
+import Language.Fish.Translator.Statement
 import Monk.Runtime.Abi2
 
 -- Diagnostic spelling is an evaluated scalar, including source resumption.
@@ -42,7 +43,7 @@ data Site = Site (FishExpr TStr) (FishExpr TStr)
 data OpenMode = ReadFile | WriteFile | AppendFile | ReadWriteFile
   deriving stock (Show, Eq)
 
-data ReadDestination = ReplyVariable | ScalarVariables (NonEmpty Text) | ArrayVariable
+data ReadDestination = ReplyVariable | ScalarVariables (NonEmpty SourceName) | ArrayVariable
   deriving stock (Show, Eq)
 
 data Direction = Input | Output
@@ -91,11 +92,9 @@ prepareStage :: Identifier -> Emission SomeStage -> Emission PreparedStage
 prepareStage name emission = do
   SomeStage stage <- emission
   let fields = stageArguments stage
-      remaining = ExprVariable (VarIndex name (IndexRange (Just (ExprNumLiteral 2)) Nothing))
-      kind = ExprQuotedVariable (VarIndex name (IndexSingle (ExprNumLiteral 1)))
-      count = ExprQuotedCommandSubst (builtin "count" [arg remaining] :| [])
-  emit [builtin "set" (map (arg . ExprLiteral) ["--local", "--unexport", "--unpath", identifierText name] <> map argumentExpression (toList fields))]
-  pure (PreparedStage kind count remaining)
+      remaining = elementsFrom name 2
+  emit [setCommand ["--local", "--unexport", "--unpath"] name (map argumentExpression (toList fields))]
+  pure (PreparedStage (elementVar name 1) (countFrom name 2) remaining)
 
 type role Request nominal
 
@@ -153,9 +152,9 @@ requestArguments request = case request of
 
 replyExpression :: Request operation -> Frame -> FishExpr (ReplyShape operation)
 replyExpression request frame = case request of
-  Read {} -> ExprVariable (VarIndex (slot frame SlotSessionFields) (IndexRange (Just (ExprNumLiteral 2)) Nothing))
-  Substitution {} -> ExprVariable (VarAll (slot frame SlotSessionEndpoint))
-  Spawn {} -> ExprQuotedVariable (VarScalar (slot frame SlotLastPid))
+  Read {} -> elementsFrom (slot frame SlotSessionFields) 2
+  Substitution {} -> listVar (slot frame SlotSessionEndpoint)
+  Spawn {} -> slotValue frame SlotLastPid
   Capture {} -> status
   FdClose {} -> status
   FdData {} -> status
@@ -171,7 +170,7 @@ replyExpression request frame = case request of
   ReleaseSubstitutions -> status
   Wait {} -> status
   where
-    status = ExprQuotedVariable (VarScalar "status")
+    status = scalarVar "status"
 
 bodyArguments :: Body -> [SomeArgument]
 bodyArguments (Single (SomeStage stage)) = toList (stageArguments stage)

@@ -17,12 +17,12 @@ where
 import Control.Monad.State.Strict (gets)
 import Data.Map.Strict qualified as M
 import Data.Text qualified as T
-import Language.Bash.Arithmetic.Plan (ArithmeticExpr (..), ArithmeticOrigin (..))
+import Language.Bash.Arithmetic.Plan (ArithmeticExpr (..), ArithmeticOrigin (..), ArithmeticRead (..))
 import Language.Bash.Arithmetic.Source (ArithmeticSite, arithmeticSiteMessages)
 import Language.Bash.Plan qualified as P
+import Language.Bash.Plan.Name (SourceName)
 import Language.Bash.Plan.Operator qualified as Operator
 import Language.Fish.DSL.Internal
-import Language.Fish.DSL.Name (identifier)
 import Language.Fish.Translator.ArithmeticPlan
 import Language.Fish.Translator.Binding qualified as Binding
 import Language.Fish.Translator.Boundary (helperNames)
@@ -31,7 +31,7 @@ import Language.Fish.Translator.Emission (Emission, emit)
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
 import Language.Fish.Translator.Primitive
 import Language.Fish.Translator.Statement
-import Monk.Runtime.Abi2 (CliOpcode (CliInteger, CliPattern))
+import Monk.Runtime.Abi2 (CliOpcode (CliInteger))
 import Monk.Translation.Types
 import Prelude hiding (gets)
 
@@ -40,8 +40,7 @@ import Prelude hiding (gets)
 invokePrimitive :: (KnownPrimitive operation) => Identifier -> Emission (Primitive operation) -> Materialize scope (Emission Identifier)
 invokePrimitive role request = do
   let contract = primitiveContract request
-  needNative (contractOperation contract) (contractReason contract)
-  traverse_ (needProgram (RequiresFishFeature NulDelimitedCapture)) (contractTransportReason contract)
+  registerPrimitive (contractRequirement contract)
   frame <- gets materialFrame
   temporary <- fresh role
   let capture primitive = case contractTransport contract of
@@ -49,6 +48,12 @@ invokePrimitive role request = do
         NulPipeline -> captureList temporary (Stmt (primitiveCommand frame primitive [splitNul]))
         PacketLines -> captureList temporary (primitiveStatement frame primitive)
   pure ((request >>= capture) $> temporary)
+
+-- | The one registration that native values, matches and arithmetic share.
+registerPrimitive :: PrimitiveRequirement -> Materialize scope ()
+registerPrimitive requirement = do
+  needNative (requiredOperation requirement) (requiredReason requirement)
+  traverse_ (needProgram (RequiresFishFeature NulDelimitedCapture)) (requiredTransport requirement)
 
 -- | Capture the NUL-delimited fields one statement writes, without a byte limit.
 captureNulFields :: Identifier -> FishStatement -> Emission ()
@@ -70,12 +75,12 @@ captureList name producer =
 -- values do not hit ARG_MAX. The result statement reports the match as its
 -- status. A pattern without active wildcards is a plain string comparison and
 -- needs no native capability.
-matchPattern :: Text -> P.Pattern -> Materialize scope (FishExpr TStr -> [(Bool, FishExpr TStr)] -> FishStatement)
-matchPattern reason (P.MkPattern source) = do
+matchPattern :: PatternUse -> P.Pattern -> Materialize scope (FishExpr TStr -> [(Bool, FishExpr TStr)] -> FishStatement)
+matchPattern use (P.MkPattern source) = do
   frame <- gets materialFrame
   if any active source
     then do
-      needNative (contractOperation (primitiveContract (Proxy :: Proxy (Primitive CliPattern)))) reason
+      registerPrimitive (matchRequirement use)
       pure (\subject parts -> primitiveStatement frame (MatchPattern subject parts))
     else pure (\subject parts -> builtin "test" [arg subject, literalArg "=", arg (foldl' ExprStringConcat (ExprLiteral "") (map snd parts))])
   where
@@ -94,14 +99,16 @@ data ArithmeticContext = ArithmeticExpansion | ArithmeticInCommand
 data ArithmeticRequest
   = -- | An expression with its source site, the storage of the variables it
     -- assigns, and the statements that follow its failure diagnostic.
-    Evaluate ArithmeticContext ArithmeticSite ArithmeticExpr (M.Map Text P.Storage) [FishStatement]
-  | -- | A @test@ or @[[@ comparison of two captured operands. It has no failure
-    -- path because Bash has none here: normalization admits only proven integer
+    Evaluate ArithmeticContext ArithmeticSite (ArithmeticExpr SourceName) (M.Map SourceName P.Storage) [FishStatement]
+  | -- | A @test@ or @[[@ comparison of two captured operands. It reports no
+    -- failure because Bash has none here: normalization admits only proven integer
     -- operands, and comparing integers cannot fail. An operand such as
     -- @$((1/0))@ is its own 'Evaluate' request, which reports the error and
     -- leaves the shell before the comparison starts, as Bash does. Operands
     -- that Bash itself would reject while comparing (@[[ 1/0 -eq 1 ]]@,
-    -- @[ abc -lt 1 ]@) never reach materialization.
+    -- @[ abc -lt 1 ]@) never reach materialization. The one failure left is the
+    -- native helper's own (@runtime-helper-failure@): the comparison drops its
+    -- code without a diagnostic and leaves status 2.
     CompareIntegers Operator.NumericComparison Identifier Identifier
 
 -- | Evaluate a request. The success statements receive the Bash status (0 for a
@@ -110,12 +117,15 @@ data ArithmeticRequest
 invokeArithmetic :: ArithmeticRequest -> (FishExpr TStr -> [FishStatement]) -> Materialize scope (Emission (FishExpr TStr))
 invokeArithmetic request success = case request of
   Evaluate context site expression bindings failure -> do
-    result <- evaluate expression bindings
+    frame <- gets materialFrame
+    let actual = bindingSlot frame
+        store name = Binding.writeBinding (Binding.bindingRuntime frame (actual name)) (M.findWithDefault P.Global name bindings)
+    result <- evaluate (scalarVar . actual) store expression
     let check = ifStatements [testEquals (arithmeticError result) ""] (success (arithmeticStatus result)) (diagnostic context site result <> failure)
     pure (emit (arithmeticStatements result <> [check]) $> arithmeticValue result)
   CompareIntegers operator left right -> do
-    let variable = ArithmeticVariable . identifierText
-    result <- evaluate (ArithmeticBinary (Operator.comparisonArithmetic operator) (variable left) (variable right)) mempty
+    let operand = ArithmeticVariable . ReadBinding
+    result <- evaluate scalarVar (\name value -> [assign [] name value]) (ArithmeticBinary (Operator.comparisonArithmetic operator) (operand left) (operand right))
     pure (emit (arithmeticStatements result <> success (arithmeticStatus result)) $> arithmeticValue result)
 
 -- | Emit the exact source diagnostic selected by the first failing operation.
@@ -131,20 +141,17 @@ diagnostic context site result =
     inCommand = case context of ArithmeticExpansion -> False; ArithmeticInCommand -> True
     report message = builtin "printf" [literalArg "%s", literalArg message, RedirectVal (DuplicateRedirect 1 WriteTo 2)]
 
-evaluate :: ArithmeticExpr -> M.Map Text P.Storage -> Materialize scope ArithmeticMaterialization
-evaluate expression bindings = do
+-- | Lower an expression with the given ways to read and write its names.
+evaluate :: (name -> FishExpr TStr) -> (name -> FishExpr TStr -> [FishStatement]) -> ArithmeticExpr name -> Materialize scope ArithmeticMaterialization
+evaluate getter setter expression = do
   prefix <- fresh "arithmetic"
   frame <- gets materialFrame
-  let contract = primitiveContract (Proxy :: Proxy (Primitive CliInteger))
-      actualName = fmap (bindingSlot frame) . identifier
-      getter "#" = pure (countOf "argv")
-      getter name = scalarVar <$> actualName name
-      setter name value = do
-        actual <- actualName name
-        pure (Binding.writeBinding (Binding.bindingRuntime frame actual) (M.findWithDefault P.Global name bindings) value)
-  result <- either (\message -> lift (Left (planDiagnostic "arithmetic-materialization" message :| []))) pure (materializeArithmetic frame prefix getter setter expression)
-  unless (null (arithmeticRequirements result)) (needNative (contractOperation contract) (contractReason contract))
+  let requirement = contractRequirement (primitiveContract (Proxy :: Proxy (Primitive CliInteger)))
+      result = materializeArithmetic frame prefix getter setter expression
+      native = not (null (arithmeticHelpers result))
+  when native (registerPrimitive requirement)
   existing <- gets (Helpers.names . materialHelpers)
   registerHelpers [helper | helper <- arithmeticHelpers result, all (`notElem` existing) (helperNames [helper])]
-  traverse_ mergeRequirement (arithmeticRequirements result)
+  -- The helper's own native call is a second recorded use.
+  when native (needOperation (requiredOperation requirement) (requiredReason requirement))
   pure result

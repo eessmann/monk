@@ -63,7 +63,7 @@ nativeRuntimeSetup cfg frame requiredOperations
   | otherwise =
       [ assign [SetLocal] "fish_read_limit" (ExprLiteral "0"),
         assign [SetLocal] path pathValue,
-        ifStatements [builtin "test" [literalArg "-n", arg pathValue]] [] [assign [] path selected],
+        ifStatements [testNonempty pathValue] [] [assign [] path selected],
         assignList [SetLocal] path resolvedPath,
         assignList [SetLocal] (slot frame SlotNativeDescription) (ExprCommandSubst (describe :| [])),
         ifStatements [testEquals (scalarVar "status") "0"] [] failure,
@@ -97,6 +97,6 @@ entryDirectory frame = ExprQuotedCommandSubst (filename :| [original, directory,
   where
     fileName = slotValue frame SlotEntryFilename
     filename = assign [SetLocal] (slot frame SlotEntryFilename) (quotedCapture (builtin "status" [literalArg "current-filename"]))
-    original = ifStatements [builtin "test" [arg fileName, literalArg "=", arg (scalarVar "MONK_LAUNCH_WRAPPER"), literalArg "-a", literalArg "-n", arg (scalarVar "MONK_LAUNCH_ORIGINAL")]] [assign [] (slot frame SlotEntryFilename) (scalarVar "MONK_LAUNCH_ORIGINAL")] []
+    original = ifStatements [builtin "test" [arg fileName, literalArg "=", arg (scalarVar launchWrapper), literalArg "-a", literalArg "-n", arg (scalarVar launchOriginal)]] [assign [] (slot frame SlotEntryFilename) (scalarVar launchOriginal)] []
     directory = assignList [SetLocal] (slot frame SlotEntryDirectory) (ExprCommandSubst (Stmt (Pipeline (MkFishJobPipeline False [] (builtin "path" [literalArg "dirname", literalArg "--null-out", literalArg "--", arg fileName]) [PipeTo [] (builtin "string" [literalArg "split0"])])) :| []))
     result = builtin "printf" [literalArg "%s/.", arg (slotValue frame SlotEntryDirectory)]

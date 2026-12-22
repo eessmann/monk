@@ -1,6 +1,7 @@
 -- | A closed arithmetic operation tree. No expression text reaches the runtime.
 module Language.Bash.Arithmetic.Plan
   ( ArithmeticExpr (..),
+    ArithmeticRead (..),
     ArithmeticOrigin (..),
     UnaryOperator (..),
     BinaryOperator (..),
@@ -20,21 +21,34 @@ import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List qualified as List
 import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
+import GHC.Show (Show (showsPrec))
+import Language.Bash.Plan.Name (SourceName, sourceName)
 import Monk.Runtime.Abi2 (IntegerOpcode (..), integerOpcodeName)
 import Monk.Runtime.Integer qualified as Integer
 import ShellCheck.AST
 
-data ArithmeticExpr
-  = ArithmeticLocated ArithmeticOrigin ArithmeticExpr
+-- | An expression over parsed names: a plan's source bindings, or the
+-- identifiers of values the materializer has already captured.
+data ArithmeticExpr name
+  = ArithmeticLocated ArithmeticOrigin (ArithmeticExpr name)
   | ArithmeticLiteral Integer
-  | ArithmeticVariable Text
-  | ArithmeticUnary UnaryOperator ArithmeticExpr
-  | ArithmeticBinary BinaryOperator ArithmeticExpr ArithmeticExpr
-  | ArithmeticAssign Text (Maybe BinaryOperator) ArithmeticExpr
-  | ArithmeticUpdate UpdatePosition UpdateDirection Text
-  | ArithmeticConditional ArithmeticExpr ArithmeticExpr ArithmeticExpr
-  | ArithmeticSequence (NonEmpty ArithmeticExpr)
+  | ArithmeticVariable (ArithmeticRead name)
+  | ArithmeticUnary UnaryOperator (ArithmeticExpr name)
+  | ArithmeticBinary BinaryOperator (ArithmeticExpr name) (ArithmeticExpr name)
+  | ArithmeticAssign name (Maybe BinaryOperator) (ArithmeticExpr name)
+  | ArithmeticUpdate UpdatePosition UpdateDirection name
+  | ArithmeticConditional (ArithmeticExpr name) (ArithmeticExpr name) (ArithmeticExpr name)
+  | ArithmeticSequence (NonEmpty (ArithmeticExpr name))
   deriving stock (Eq, Show)
+
+-- | A value that an expression reads by name.
+data ArithmeticRead name = ReadBinding name | ReadArgumentCount
+  deriving stock (Eq)
+
+instance (Show name) => Show (ArithmeticRead name) where
+  showsPrec precedence = \case
+    ReadBinding name -> showsPrec precedence name
+    ReadArgumentCount -> showsPrec precedence ("#" :: Text)
 
 -- | Original parser identity, retained without carrying executable syntax.
 newtype ArithmeticOrigin = MkArithmeticOrigin Int
@@ -71,12 +85,12 @@ data UpdatePosition = PrefixUpdate | PostfixUpdate
 data UpdateDirection = Increment | Decrement
   deriving stock (Eq, Show)
 
-normalizeArithmetic :: Token -> Either Text ArithmeticExpr
+normalizeArithmetic :: Token -> Either Text (ArithmeticExpr SourceName)
 normalizeArithmetic token =
   let Id tokenIdentity = getId token
    in ArithmeticLocated (MkArithmeticOrigin tokenIdentity) <$> normalizeNode token
 
-normalizeNode :: Token -> Either Text ArithmeticExpr
+normalizeNode :: Token -> Either Text (ArithmeticExpr SourceName)
 normalizeNode = \case
   T_Arithmetic _ inner -> normalizeArithmetic inner
   T_DollarArithmetic _ inner -> normalizeArithmetic inner
@@ -87,11 +101,11 @@ normalizeNode = \case
     Just (single NE.:| []) -> normalizeArithmetic single
     Just values' -> ArithmeticSequence <$> traverse normalizeArithmetic values'
   TA_Expansion _ [single] -> normalizeArithmetic single
-  TA_Variable _ name [] -> ArithmeticVariable <$> variableName (toText name)
-  T_DollarBraced _ _ (T_NormalWord _ [T_Literal _ name]) -> ArithmeticVariable <$> variableName (toText name)
-  T_DollarBraced _ _ (T_Literal _ name) -> ArithmeticVariable <$> variableName (toText name)
-  T_DollarBraced _ _ (T_NormalWord _ [T_ParamSubSpecialChar _ "#"]) -> pure (ArithmeticVariable "#")
-  T_ParamSubSpecialChar _ "#" -> pure (ArithmeticVariable "#")
+  TA_Variable _ name [] -> ArithmeticVariable . ReadBinding <$> variableName (toText name)
+  T_DollarBraced _ _ (T_NormalWord _ [T_Literal _ name]) -> ArithmeticVariable . ReadBinding <$> variableName (toText name)
+  T_DollarBraced _ _ (T_Literal _ name) -> ArithmeticVariable . ReadBinding <$> variableName (toText name)
+  T_DollarBraced _ _ (T_NormalWord _ [T_ParamSubSpecialChar _ "#"]) -> pure (ArithmeticVariable ReadArgumentCount)
+  T_ParamSubSpecialChar _ "#" -> pure (ArithmeticVariable ReadArgumentCount)
   T_Literal _ spelling -> ArithmeticLiteral <$> integerLiteral (toText spelling)
   TA_Unary _ spelling inner ->
     let operation = T.filter (/= '|') (toText spelling)
@@ -112,20 +126,14 @@ normalizeNode = \case
     ArithmeticAssign name operation <$> normalizeArithmetic right
   _ -> Left "Arithmetic requires a parsed integer operation and scalar operands; array and runtime-expression forms are unsupported"
 
-lvalue :: Token -> Either Text Text
+lvalue :: Token -> Either Text SourceName
 lvalue = \case
   TA_Variable _ name [] -> variableName (toText name)
   TA_Parenthesis _ inner -> lvalue inner
   _ -> Left "Arithmetic assignment requires a scalar variable"
 
-variableName :: Text -> Either Text Text
-variableName value =
-  case T.uncons value of
-    Just (firstCharacter, rest) | initial firstCharacter && T.all subsequent rest -> pure value
-    _ -> Left "Arithmetic variable is not an ordinary scalar name"
-  where
-    initial character = character == '_' || isAsciiLower character || isAsciiUpper character
-    subsequent character = initial character || isDigit character
+variableName :: Text -> Either Text SourceName
+variableName = first (const "Arithmetic variable is not an ordinary scalar name") . sourceName
 
 unaryOperator :: Text -> Either Text UnaryOperator
 unaryOperator = \case
@@ -224,7 +232,7 @@ binaryOpcode = \case
   LogicalAnd -> IntegerLogicalAnd
   LogicalOr -> IntegerLogicalOr
 
-constantValue :: ArithmeticExpr -> Maybe Integer
+constantValue :: ArithmeticExpr name -> Maybe Integer
 constantValue = \case
   ArithmeticLocated _ inner -> constantValue inner
   ArithmeticLiteral value -> Just (Integer.wrap value)

@@ -21,7 +21,7 @@ module Language.Bash.Plan.Normalize.Commands
     normalizeWait,
     normalizeReturn,
     normalizeExit,
-    safeBuiltins,
+    safeBuiltin,
     unsupportedBuiltins,
     validatePrintf,
   )
@@ -36,6 +36,7 @@ import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Directory qualified as Directory
 import Language.Bash.Plan.Effects qualified as Effects
 import Language.Bash.Plan.Facts (DenseLength (..))
+import Language.Bash.Plan.Name (CallName, SourceName, callNameText, sourceNameText)
 import Language.Bash.Plan.Normalize.Context
 import Language.Bash.Plan.Normalize.Control qualified as Control
 import Language.Bash.Plan.Normalize.Expansion qualified as Expansion
@@ -61,19 +62,21 @@ normalizeFunctionCall child token name arguments = do
   current <- gets (`dependenciesCurrent` name)
   unless current (reject token "call-binding-context" "A function dependency was redefined after this body was normalized")
   initializedLocals <- gets localsInitialized
+  imports <- gets nImports
   when
     (not localDefinition && not initializedLocals)
     (reject token "import-unset-environment" "Imported functions cannot observe an uninitialized local environment fallback")
-  let target
+  let imported = M.lookup name (callerFunctions (callerContract cfg))
+      -- The contract admits only declared variables as function writes.
+      importedWrites = S.filter (\variable -> maybe False (S.member (sourceNameText variable) . functionWrites) imported) imports
+      target
         | localDefinition = name
-        | otherwise = maybe name functionTarget (M.lookup name (callerFunctions (callerContract cfg)))
-      importedEffects =
-        maybe False (not . S.null . S.intersection (S.fromList resolutionVariables) . functionWrites) (M.lookup name (callerFunctions (callerContract cfg)))
+        | otherwise = maybe name functionTarget imported
       importedDirectoryEffects = M.findWithDefault noDirectoryPermissions name (callerFunctionDirectories (callerContract cfg))
-  checkedFunctionCommand token target
+  command <- checkedFunctionCommand token target
   wordsValue <- Expansion.normalizeWords child arguments
-  modify' (invalidate (AfterFunctionCall name (CallEffects importedEffects importedDirectoryEffects)))
-  pure (P.Invoke (P.Function target) wordsValue)
+  modify' (invalidate (AfterFunctionCall name (CallEffects importedWrites importedDirectoryEffects)))
+  pure (P.Invoke (P.Function command) wordsValue)
 
 normalizeReadonly :: ChildNormalizer scope -> Token -> [Token] -> Normalize scope (P.StatementNode scope)
 normalizeReadonly child token arguments = do
@@ -185,9 +188,8 @@ normalizeDeclarations child local parent operands = do
   -- sequenced, before any declaration installs its destination.
   values <- forM operands $ \operand -> do
     (name, value) <- case operand of
-      T_Assignment _ Assign name [] value -> pure (toText name, Just value)
+      T_Assignment _ Assign spelling [] value -> (,Just value) <$> checkedName operand (toText spelling)
       _ -> (,Nothing) <$> literalName parent operand
-    checkedName operand name
     rejectArrayScalar operand name
     when (not local && name == "IFS") (reject operand "export-ifs" "Exported IFS requires an explicit source environment alias")
     storage <- storageFor operand local name
@@ -210,20 +212,13 @@ normalizeDeclarations child local parent operands = do
   pure (P.DeclarationCommand declarations)
 
 -- A write is proved only after its RHS has established the current facts.
-updateArray :: Token -> Text -> Either Int Natural -> Normalize scope ()
-updateArray token name operation = do
-  checkedName token name
+updateArray :: Token -> SourceName -> DenseWrite -> Normalize scope ()
+updateArray token name write = do
   flow <- get
-  case transitionDense prove flow of
-    Left (code, message) -> reject token code message
+  case updateDense name write flow of
+    Left UnprovedShape -> reject token "array-shape" "An indexed array requires a proved dense owned shape"
+    Left SparseWrite -> reject token "array-sparse-write" "Indexed assignment cannot create a sparse array"
     Right updated -> put updated
-  where
-    prove :: FlowFacts world -> Either (Text, Text) (DenseUpdate world)
-    prove facts = do
-      proof <- maybe (Left ("array-shape", "An indexed array requires a proved dense owned shape")) Right (lookupDense facts name)
-      case operation of
-        Left offset -> maybe (Left ("array-sparse-write", "Indexed assignment cannot create a sparse array")) Right (writeDenseAt facts proof offset)
-        Right count -> Right (appendDenseBy facts proof count)
 
 literalArrayIndex :: Token -> Normalize scope Int
 literalArrayIndex token = case token of
@@ -238,35 +233,38 @@ normalizeAssignment :: ChildNormalizer scope -> Bool -> Token -> Normalize scope
 normalizeAssignment child local token = do
   node <- case token of
     T_Assignment _ operation rawName [] (T_Array _ elements) -> do
-      let name = toText rawName
+      arrayContext token
+      name <- checkedName token (toText rawName)
       storage <- arrayStorage token local name
       wordsValue <- Expansion.normalizeWords child elements
       unless (all (\case P.OneField _ -> True; _ -> False) wordsValue) (reject token "array-construction-cardinality" "Dense array construction currently needs one field per element")
       if operation == Append
-        then updateArray token name (Right (fromIntegral (length wordsValue)))
+        then updateArray token name (AppendElements (fromIntegral (length wordsValue)))
         else modify' (assign (AssignDenseArray name (KnownLength (fromIntegral (length wordsValue)))))
       pure ((if operation == Append then P.AppendArray else P.AssignArray) storage name wordsValue)
     T_Assignment _ Assign rawName [index] value -> do
-      let name = toText rawName
+      arrayContext token
+      name <- checkedName token (toText rawName)
       storage <- arrayStorage token local name
       offset <- literalArrayIndex index
       scalar <- Expansion.normalizeScalar child value
-      updateArray token name (Left offset)
+      updateArray token name (WriteElement offset)
       pure (P.AssignArrayElement storage name offset scalar)
     _ -> do
-      (name, value, appendValue) <- case token of
+      (spelling, value, appendValue) <- case token of
         T_Assignment _ Assign name [] value -> pure (toText name, value, False)
         T_Assignment _ Append name [] value -> pure (toText name, value, True)
         _ | local, isJust (getLiteralString token) -> reject token "unset-local-declaration" "Bare local declarations require an unset binding with owned scope lifetime"
         _ -> reject token "assignment-shape" "Assignment has no proved scalar or dense indexed storage plan"
-      checkedName token name
+      name <- checkedName token spelling
       array <- gets (`isArray` name)
       if array
         then do
           when appendValue (reject token "array-scalar-append" "Appending to element zero requires a separate array element update")
+          arrayContext token
           storage <- arrayStorage token local name
           scalar <- Expansion.normalizeScalar child value
-          updateArray token name (Left 0)
+          updateArray token name (WriteElement 0)
           pure (P.AssignArrayElement storage name 0 scalar)
         else do
           rhs <- Expansion.normalizeScalar child value
@@ -342,20 +340,21 @@ normalizeRead child token arguments = do
   target <- case arrayTarget of
     Just name -> do
       unless (null names) (reject token "read-array-operands" "Array reads currently require no additional scalar destinations")
+      arrayContext token
       storage <- arrayStorage token False name
       modify' (assign (AssignDenseArray name DynamicLength))
       pure (P.ReadArray storage name)
     Nothing -> case names of
-      [] -> P.ReadReply <$> destination "REPLY"
-      _ -> P.ReadScalars <$> traverse (\name -> (,name) <$> destination name) names
+      [] -> P.ReadReply . fst <$> destination "REPLY"
+      _ -> P.ReadScalars <$> traverse destination names
   pure (P.Read options target)
   where
-    destination name = do
-      checkedName token name
+    destination spelling = do
+      name <- checkedName token spelling
       rejectArrayScalar token name
       storage <- storageFor token False name
       modify' (assign (AssignScalar OrdinaryBinding name (ScalarFact Nothing False)))
-      pure storage
+      pure (storage, name)
     literal operand = do
       scalar <- Expansion.normalizeScalar child operand
       maybe (reject operand "read-operand" "Read options and destination names require literal operands") pure (scalarLiteral scalar)
@@ -385,7 +384,7 @@ normalizeRead child token arguments = do
             'n' -> do
               count <- maybe (reject token "read-count" "Read character counts require a bounded nonnegative decimal literal") pure (decimalIndex value)
               parseOptions options {P.readCount = Just count} arrayTarget remaining
-            _ -> checkedName token value >> parseOptions options (Just value) remaining
+            _ -> checkedName token value >>= \name -> parseOptions options (Just name) remaining
     parseFlags _ _ _ _ = reject token "read-option" "Read admits only literal -r, -d, -n, -u and -a options"
 
 normalizeDirectory :: ChildNormalizer scope -> Token -> Text -> [Token] -> Normalize scope (P.StatementNode scope)
@@ -428,8 +427,12 @@ normalizeDirectory child token command operands = do
   where
     proved path = if Directory.proveDirectoryPath path then pure path else reject token "directory-path" "Directory path has interior parent cancellation or an unsupported shape"
 
-safeBuiltins :: [Text]
+-- | Builtins whose own semantics a call keeps.
+safeBuiltins :: [CallName]
 safeBuiltins = ["echo", "printf", "true", "false", ":", "test", "["]
+
+safeBuiltin :: Text -> Maybe CallName
+safeBuiltin name = find ((== name) . callNameText) safeBuiltins
 
 unsupportedBuiltins :: [Text]
 unsupportedBuiltins = ["read", "declare", "typeset", "readonly", "export", "shopt", "trap", "exec", "shift", "wait", "cd", "pushd", "popd", "enable", "hash", "alias", "unalias", "getopts", "readarray", "mapfile", "let", "caller", "jobs", "fg", "bg", "disown", "umask", "ulimit", "bind", "help", "history", "complete", "compgen", "compopt", "dirs", "fc", "kill", "logout", "pwd", "suspend", "times", "type"]
@@ -530,7 +533,7 @@ normalizeSet child token arguments = case traverse getLiteralString arguments of
       when sourceable (reject token "sourceable-option-effect" "Persistent caller option effects are not yet represented by the sourceable contract")
       pure (P.SetOption option enabled)
 
-freezeComparison :: (Text -> Maybe Text) -> Operator.NumericComparison -> P.Scalar -> P.Scalar -> P.StatementNode scope
+freezeComparison :: (SourceName -> Maybe Text) -> Operator.NumericComparison -> P.Scalar -> P.Scalar -> P.StatementNode scope
 freezeComparison constant comparison left right =
   let writes = Effects.effectWrites (Effects.scalarEffects left <> Effects.scalarEffects right)
       freeze original@(P.Variable name) | S.notMember name writes = maybe original P.Literal (constant name)

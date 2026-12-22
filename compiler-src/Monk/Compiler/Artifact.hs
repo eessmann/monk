@@ -43,6 +43,7 @@ import GHC.Show (Show (showsPrec))
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Effects qualified as Effects
+import Language.Bash.Plan.Name (SourceName, sourceIdentifier)
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Boundary
 import Language.Fish.Translator.Context
@@ -117,7 +118,8 @@ materializeArtifact separate admissible =
 -- runtime setup its operations need surround it.
 materializeNative :: AdmissiblePlan owner target entry provider -> Control.Root scope -> Frame -> ([FishStatement], S.Set Text, Bool) -> Either (NonEmpty Diagnostic) (Artifact owner target entry provider Draft)
 materializeNative admissible root frame (body, commands, writesOutput) = do
-  bindings <- parseBindings (sourceVariables effects)
+  let names = sourceVariables effects
+      bindings = S.map sourceIdentifier names
   final <-
     execStateT
       ( do
@@ -126,7 +128,7 @@ materializeNative admissible root frame (body, commands, writesOutput) = do
           unless (S.null commands) (needOperation NativeExec "Source-located external exec failures")
           when writesOutput (needOperation NativeWrite "Bash output errno and signal semantics")
       )
-      (initialMaterialization root frame cfg "" effects bindings False)
+      (initialMaterialization root frame cfg "" effects names False)
   let operations = nativeOperations final
       complete
         | S.null (S.delete NativeLaunch operations) = standaloneBindingGuards bindings <> body
@@ -147,8 +149,9 @@ materializeNative admissible root frame (body, commands, writesOutput) = do
 materializeGeneral :: Bool -> AdmissiblePlan owner target entry provider -> Control.Root scope -> [P.Statement scope] -> Frame -> Either (NonEmpty Diagnostic) (Artifact owner target entry provider Draft)
 materializeGeneral separate admissible root statements frame = do
   let identityTag = show (cfg, statements)
-  bindings <- parseBindings (sourceVariables effects <> S.delete "#" (M.keysSet (callerVariables (callerContract cfg))))
-  arrays <- parseBindings (Effects.effectArrays effects)
+      names = sourceVariables effects <> P.normalizedImports (admissibleNormalized admissible)
+      bindings = S.map sourceIdentifier names
+      arrays = S.map sourceIdentifier (Effects.effectArrays effects)
   (body, final) <-
     runStateT
       ( do
@@ -167,7 +170,7 @@ materializeGeneral separate admissible root statements frame = do
             needProgram (RequiresFishFeature FunctionScopeSharing) "Sourceable caller frame"
           lowerStatements False statements
       )
-      (initialMaterialization root frame cfg identityTag effects bindings separate)
+      (initialMaterialization root frame cfg identityTag effects names separate)
   let status = slotValue frame SlotStatus
       sourceOrigin = fromMaybe "<input>" (listToMaybe [srcFile (rangeStart range) | P.Statement (Just range) _ <- statements])
       demand =
@@ -179,8 +182,7 @@ materializeGeneral separate admissible root statements frame = do
             demandIfs = S.member "IFS" bindings,
             demandSubstitution = Effects.effectSubstitution effects
           }
-      initialValue = \case InitialLiteral value -> value; InitialSourceOrigin -> sourceOrigin
-      initialization = [assign [SetGlobal] (slot frame role) (ExprLiteral (initialValue start)) | (role, start) <- initialisedSlots demand]
+      initialization = [assign [SetGlobal] (slot frame role) value | (role, value) <- initialisedSlots sourceOrigin demand]
       moduleDefinitions = M.elems (materialModules final)
       moduleFunctions = helperNames moduleDefinitions
       moduleRoot = slot frame SlotModuleRoot
@@ -209,5 +211,5 @@ needEntry cfg = do
 nativeOperations :: Materialization scope -> S.Set NativeOperation
 nativeOperations final = foldMap (\case RequiresNativeRuntime _ _ operations -> operations; _ -> mempty) (M.keys (materialRequirements final))
 
-sourceVariables :: Effects.Effects -> S.Set Text
-sourceVariables effects = S.delete "#" (Effects.effectReads effects <> Effects.effectWrites effects)
+sourceVariables :: Effects.Effects -> S.Set SourceName
+sourceVariables effects = Effects.effectReads effects <> Effects.effectWrites effects

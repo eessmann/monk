@@ -21,16 +21,13 @@ module Language.Fish.Translator.Plan
 where
 
 import Data.Map.Strict qualified as M
-import Data.Text qualified as T
 import GHC.Show (Show (showsPrec))
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Normalize (normalizeDocument, normalizeSource)
 import Language.Fish.DSL.Internal (Script)
-import Language.Fish.Translator.Context (planDiagnostic)
 import Monk.Compiler.Artifact qualified as Artifact
 import Monk.Translation.Types
 import ShellCheck.Interface (ParseResult)
-import System.FilePath (isAbsolute)
 
 -- | A projection always retains the complete admitted owner. Module views
 -- cannot swap a script while preserving an unrelated admission receipt.
@@ -85,10 +82,7 @@ compileSourceBundle = compileMaterialization True
 -- This constructor owns the complete loader; no wrapper is appended to an
 -- already admitted script by output planning.
 compileBundleLoader :: FilePath -> PlannedBundle -> Either (NonEmpty Diagnostic) PlannedTranslation
-compileBundleLoader entry bundle = do
-  unless
-    (isAbsolute entry && not (T.any (== '\0') (toText entry)))
-    (Left (planDiagnostic "bundle-loader-path" "A bundle loader needs an absolute NUL-free generation entry" :| []))
+compileBundleLoader entry bundle =
   case plannedBundleEntry bundle of
     MkPlannedTranslation view -> do
       draft <- Artifact.loaderArtifact entry (Artifact.viewArtifact view)

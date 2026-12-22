@@ -21,7 +21,7 @@ import Language.Fish.Translator.Session.Request qualified as Request
 import Language.Fish.Translator.Statement
 
 initialize :: Frame -> [FishStatement]
-initialize frame = [assign [SetGlobal] (slot frame role) (ExprLiteral value) | (role, value) <- [(SlotTrapExit, ""), (SlotTrapErr, ""), (SlotTrapExitActive, "0"), (SlotTrapErrActive, "0"), (SlotTrapErrEnabled, "1"), (SlotPendingSignal, "0")]]
+initialize frame = [assign [SetGlobal] (slot frame role) (ExprLiteral value) | (role, value) <- trapSlots]
 
 functionEntry :: Frame -> [FishStatement]
 functionEntry frame = [assign [SetLocal] (slot frame SlotTrapErrSaved) (slotValue frame SlotTrapErr), assign [SetLocal] (slot frame SlotTrapErrEnabled) (ExprLiteral "0")]
@@ -55,7 +55,7 @@ definitions frame = [function TrapExitHelper exitBody, function TrapErrHelper er
     invoke role = Stmt (CommandExpr (variableExecutable (slot frame role)) [arg (listVar "argv")])
     function helper body = Stmt (Function (MkFishFunction (helperName frame helper) [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE body)))
     equal role = testEquals (value role)
-    present role = builtin "test" [literalArg "-n", arg (value role)]
+    present role = testNonempty (value role)
     exitBody =
       [ assign [SetLocal] (slot frame SlotTrapExitStatus) (elementVar "argv" 1),
         assign [SetLocal] (slot frame SlotCallbackOrigin) (elementVar "argv" 2),

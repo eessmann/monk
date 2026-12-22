@@ -18,7 +18,7 @@ import ShellCheck.Interface (Position (..))
 data ArithmeticSite = MkArithmeticSite Text Int Int Text [(ArithmeticOrigin, Text, Text)]
   deriving stock (Eq, Show)
 
-arithmeticSite :: Int -> Text -> Map Id (Position, Position) -> Token -> ArithmeticExpr -> Either Text ArithmeticSite
+arithmeticSite :: Int -> Text -> Map Id (Position, Position) -> Token -> ArithmeticExpr name -> Either Text ArithmeticSite
 arithmeticSite commandLine document positions wrapper expression = do
   (startPosition, endPosition) <- positionPair wrapper
   beginOffset <- offset startPosition
@@ -91,7 +91,7 @@ originOf token = let Id tokenIdentity = getId token in MkArithmeticOrigin tokenI
 tokens :: Token -> [Token]
 tokens token@(OuterToken _ children) = token : concatMap tokens (toList children)
 
-failingOrigins :: Maybe ArithmeticOrigin -> ArithmeticExpr -> Set ArithmeticOrigin
+failingOrigins :: Maybe ArithmeticOrigin -> ArithmeticExpr name -> Set ArithmeticOrigin
 failingOrigins origin = \case
   ArithmeticLocated location inner -> failingOrigins (Just location) inner
   ArithmeticBinary operator left right -> own (operator `elem` [Divide, Remainder, Power]) <> failingOrigins origin left <> failingOrigins origin right

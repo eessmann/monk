@@ -158,8 +158,8 @@ normalizeLoop statement token inverted condition body = scopedLoop ConditionLoop
   pure (P.WhileLoop inverted owned, leaveLoop before after)
 
 normalizeForIn :: StatementNormalizer -> Token -> Text -> [Token] -> [Token] -> Normalize scope (P.StatementNode scope)
-normalizeForIn statement token binder values body = do
-  unless (binder == "_") (checkedName token binder)
+normalizeForIn statement token spelling values body = do
+  binder <- if spelling == "_" then pure "_" else checkedName token spelling
   rejectArrayScalar token binder
   storage <- storageFor token False binder
   wordsValue <- Expansion.normalizeWords (normalizeChild statement) values
@@ -243,8 +243,8 @@ varyingSource (P.Statement _ node) = case node of
 -- the body.
 normalizeFunction :: StatementNormalizer -> Token -> Text -> Token -> Normalize scope (P.StatementNode scope)
 normalizeFunction statement token name body = do
-  checkedName token name
-  checkedFunctionCommand token name
+  _ <- checkedName token name
+  _ <- checkedFunctionCommand token name
   cfg <- gets nConfig
   when
     (entryMode cfg == Sourceable && not (S.member name (callerExportedFunctions (callerContract cfg))))

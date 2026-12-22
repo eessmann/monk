@@ -12,6 +12,7 @@ import Data.Set qualified as S
 import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Effects qualified as Effects
+import Language.Bash.Plan.Name (sourceIdentifier)
 import Language.Bash.Plan.Operator qualified as Operator
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Executable (ownedCommand, ownedIdentifier)
@@ -29,6 +30,7 @@ import Language.Fish.Translator.Invocation qualified as Invocation
 import Language.Fish.Translator.Native qualified as Native
 import Language.Fish.Translator.NativeInvocation
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
+import Language.Fish.Translator.Primitive (PatternUse (ConditionPattern))
 import Language.Fish.Translator.Region qualified as Region
 import Language.Fish.Translator.Session qualified as Session
 import Language.Fish.Translator.Session.Request qualified as Request
@@ -118,7 +120,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     subjectEmission <- Words.materializeScalar childMaterialization subject
     saved <- fresh "pattern_subject"
     patternEmission <- Words.materializePatternParts childMaterialization patternValue
-    match <- matchPattern "Quote-aware conditional byte pattern" patternValue
+    match <- matchPattern ConditionPattern patternValue
     capture <- captureStatus
     status <- runtimeSlot SlotStatus
     zero <- setSourceStatus (ExprLiteral "0")
@@ -200,7 +202,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     target <- bindingName name
     status <- setSourceStatus (ExprLiteral "0")
     grouped <- gets materialAssignment
-    pure (renderEmission (fmap (\value -> arrayWrite storage target (identifierText target <> "[" <> show (index + 1) <> "]") [arg value] <> [status | not grouped]) valueEmission))
+    pure (renderEmission (fmap (\value -> arrayWrite storage target (Just (index + 1)) [arg value] <> [status | not grouped]) valueEmission))
   P.Erase name -> do
     target <- bindingName name
     status <- setSourceStatus (ExprLiteral "0")
@@ -211,7 +213,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     Control.consumeSetArguments root target `seq` pure ()
     argumentEmission <- Region.fieldsEmission <$> Words.materializeWords childMaterialization wordsValue
     status <- setSourceStatus (ExprLiteral "0")
-    pure (renderEmission (fmap (\arguments -> [builtin "set" (arg (ExprLiteral "argv") : map argumentExpression arguments), status]) argumentEmission))
+    pure (renderEmission (fmap (\arguments -> [setCommand [] "argv" (map argumentExpression arguments), status]) argumentEmission))
   P.DirectoryOperation operation -> do
     needNative NativeDirectory "Parent directory transition and actual diagnostics"
     prefix <- freshOwned "directory_"
@@ -250,8 +252,8 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     zero <- setSourceStatus (ExprLiteral "0")
     one <- setSourceStatus (ExprLiteral "1")
     guards <- errexitGuard suppressed
-    let enough = builtin "test" [arg (ExprQuotedCommandSubst (builtin "count" [arg (ExprVariable (VarAll "argv"))] :| [])), arg (ExprLiteral "-ge"), arg (ExprLiteral (show count))]
-        remove = [builtin "set" [arg (ExprLiteral "--erase"), arg (ExprLiteral ("argv[1.." <> show count <> "]"))] | count > 0]
+    let enough = builtin "test" [arg (countOf "argv"), arg (ExprLiteral "-ge"), arg (ExprLiteral (show count))]
+        remove = [eraseElements "argv" 1 count | count > 0]
     pure ([ifStatements [enough] (remove <> [zero]) [one]] <> guards)
   P.ArithmeticFor initial loopBody -> do
     failed <- fresh "arithmetic_loop_failed"
@@ -293,9 +295,9 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
         renderEmission $
           fmap
             ( \arguments ->
-                [ builtin "set" (arg (ExprLiteral (identifierText values)) : map argumentExpression arguments),
+                [ setCommand [] values (map argumentExpression arguments),
                   assign [SetLocal] result (ExprLiteral "0"),
-                  Stmt (For iteration (ExprVariable (VarAll values)) (bodyNE ([statement | name /= "_", statement <- Binding.writeBinding (Binding.bindingRuntime frame target) storage (scalarVar iteration)] <> bodyValue <> [assign [] result (scalarVar status)])) []),
+                  Stmt (For iteration (listVar values) (bodyNE ([statement | name /= "_", statement <- Binding.writeBinding (Binding.bindingRuntime frame target) storage (scalarVar iteration)] <> bodyValue <> [assign [] result (scalarVar status)])) []),
                   resultStatus
                 ]
             )
@@ -312,7 +314,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     helpers <- gets materialHelpers
     wrapper <- freshOwned "function_entry"
     nativeOperations <- gets (foldMap (\case RequiresNativeRuntime _ _ operations -> operations; _ -> mempty) . M.keys . materialRequirements)
-    bindings <- gets materialBindings
+    bindings <- gets (S.map sourceIdentifier . materialBindings)
     traps <- gets materialTraps
     let directBody = [statement | traps, statement <- Traps.functionEntry frame] <> bodyValue <> [Stmt (ReturnScalar (if null bodyValue then ExprLiteral "0" else scalarVar status))]
         framedBody = sourceableEntry cfg bindings nativeOperations frame identityTag (slotValue frame SlotIncoming) wrapper [] (Helpers.definitions helpers) bodyValue
@@ -336,7 +338,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     status <- runtimeSlot SlotStatus
     argumentEmission <-
       if null (P.sourceRequestArguments request)
-        then pure (pure [SomeArgument (ListArgument (ExprVariable (VarAll "argv")))])
+        then pure (pure [SomeArgument (ListArgument (listVar "argv"))])
         else Region.fieldsEmission <$> Words.materializeWords childMaterialization (P.sourceRequestArguments request)
     effective <- fresh "source_arguments"
     let mayInherit = not (null (P.sourceRequestArguments request)) && not (any P.guaranteesField (P.sourceRequestArguments request))
@@ -344,7 +346,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
           let arguments = map argumentExpression fields
            in if mayInherit
                 then
-                  [ builtin "set" (map (arg . ExprLiteral) ["--local", "--unexport", "--unpath", "--", identifierText effective] <> arguments),
+                  [ setCommand ["--local", "--unexport", "--unpath", "--"] effective arguments,
                     ifStatements
                       [queryElement [] effective 1]
                       [callFunction (ownedCommand entry) [arg (listVar effective)]]
@@ -459,7 +461,7 @@ lowerRead suppressed options target = do
     P.ReadScalars names -> concat <$> traverse write (zip [1 ..] names)
     P.ReadArray storage name -> do
       actual <- bindingName name
-      pure (arrayWrite storage actual (identifierText actual) [arg (Request.replyExpression request frame)])
+      pure (arrayWrite storage actual Nothing [arg (Request.replyExpression request frame)])
   pure ([Session.request frame request, captured, ifStatements [testEquals (value 0) "1"] assignments []] <> guards)
 
 lowerHeader :: Identifier -> P.Statement scope -> Materialize scope (Emission (FishExpr TStr))

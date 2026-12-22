@@ -6,11 +6,12 @@
 -- | Flow facts: the normalizer's finite, opaque knowledge about bindings,
 -- arrays, functions, loop edges and the execution directory.
 --
--- A 'Normalization' pairs a read-only normalization context with the flow
--- facts and the separately accumulated discoveries. Callers inspect it only
--- through queries and change it only through the named transitions below.
--- Every transition opens a fresh nominal flow world, so a dense-array proof
--- minted before a transition cannot be applied after it.
+-- A 'Normalization' holds four things: the read-only context, the lexical
+-- place being normalized, the flow facts and the accumulated discoveries.
+-- Callers inspect it only through queries and change it only through the named
+-- transitions below, none of which can reach the context. Every transition
+-- opens a fresh nominal flow world. Dense-array proofs belong to one world and
+-- stay inside this module.
 module Language.Bash.Plan.Normalize.State
   ( -- * Owner
     Normalization,
@@ -18,8 +19,9 @@ module Language.Bash.Plan.Normalize.State
     initialFlow,
     rebaseNormalization,
 
-    -- * Context and discovery queries
+    -- * Context, place and discovery queries
     nConfig,
+    nImports,
     nPositions,
     nRuntimeOrigin,
     nControl,
@@ -51,7 +53,7 @@ module Language.Bash.Plan.Normalize.State
     nFunctionBodies,
     nDirectoryFacts,
     entryContext,
-    initializedImports,
+    callerVariable,
     resolutionVariables,
 
     -- * Binding transitions
@@ -89,6 +91,8 @@ module Language.Bash.Plan.Normalize.State
     leaveLoop,
     closeLoopEdges,
     BodyKind (..),
+    DocumentText (..),
+    DocumentNames (..),
     SourcedDocument (..),
     enterBody,
     leaveFunction,
@@ -108,15 +112,10 @@ module Language.Bash.Plan.Normalize.State
     selectArithmeticSuccess,
     joinFlow,
 
-    -- * Dense array proofs
-    FlowFacts,
-    withNormalizationFacts,
-    DenseProof,
-    lookupDense,
-    DenseUpdate,
-    writeDenseAt,
-    appendDenseBy,
-    transitionDense,
+    -- * Dense arrays
+    DenseWrite (..),
+    DenseFailure (..),
+    updateDense,
   )
 where
 
@@ -128,46 +127,54 @@ import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Directory qualified as Directory
 import Language.Bash.Plan.Facts (ArrayShape (..), DenseLength, appendDense, joinArrayShapes, writeDense)
 import Language.Bash.Plan.Identity (DefinitionIdentity (AbsentDefinition, ImportedDefinition), importedOccurrence)
+import Language.Bash.Plan.Name (SourceName, sourceNameText)
 import Monk.Compiler.Index (World, withWorld)
 import Monk.Translation.Types
 import ShellCheck.AST (Id)
 import ShellCheck.Interface (Position)
 
--- | The lexical context is not a flow fact. It changes only when a body or
--- statement is entered and is restored from the enclosing normalization.
-data NormalizationContext scope = NormalizationContext
+-- | What the caller supplied for the whole program. No transition receives it.
+data NormalizationContext = NormalizationContext
   { contextConfig :: TranslateConfig,
-    contextPositions :: M.Map Id (Position, Position),
-    contextRuntimeOrigin :: Text,
-    contextControl :: Control scope,
-    contextDirect :: Bool,
-    contextDocument :: Maybe Text,
-    contextSourceStack :: [Text],
-    contextCommandLine :: Int,
-    contextDescriptors :: S.Set Int,
-    contextWritableDescriptors :: S.Set Int
+    contextImports :: S.Set SourceName
+  }
+
+-- | Where the statement being normalized stands: its document, control scope
+-- and line, and the descriptors open there. It is not a flow fact, so branches
+-- never join it. Entering a statement, body or redirection changes it, and
+-- leaving one restores it from the enclosing normalization.
+data Place scope = Place
+  { placeControl :: Control scope,
+    placeDirect :: Bool,
+    placeDocument :: Maybe Text,
+    placePositions :: M.Map Id (Position, Position),
+    placeRuntimeOrigin :: Text,
+    placeSourceStack :: [Text],
+    placeCommandLine :: Int,
+    placeDescriptors :: S.Set Int,
+    placeWritableDescriptors :: S.Set Int
   }
 
 data FactData = FactData
-  { factConstants :: M.Map Text Text,
-    factNumeric :: S.Set Text,
-    factContinueNumeric :: M.Map Control.LoopKey (S.Set Text),
-    factBreakNumeric :: M.Map Control.LoopKey (S.Set Text),
-    factVariables :: S.Set Text,
+  { factConstants :: M.Map SourceName Text,
+    factNumeric :: S.Set SourceName,
+    factContinueNumeric :: M.Map Control.LoopKey (S.Set SourceName),
+    factBreakNumeric :: M.Map Control.LoopKey (S.Set SourceName),
+    factVariables :: S.Set SourceName,
     factFunctions :: S.Set Text,
     factLocalFunctions :: S.Set Text,
     factResolutionFunctions :: S.Set Text,
     factDefinitions :: M.Map Text DefinitionIdentity,
     factFunctionDependencies :: M.Map Text (M.Map Text DefinitionIdentity),
     factCurrentDependencies :: M.Map Text DefinitionIdentity,
-    factLocals :: S.Set Text,
+    factLocals :: S.Set SourceName,
     factResolutionStable :: Bool,
     factFunctionBodies :: M.Map Text (P.ScopedBody Control.FunctionRootKind),
     factSourceReturns :: S.Set P.SourceEntryContext,
     factDirectoryFacts :: Directory.DirectoryFacts,
     factDirectoryOutcomes :: Maybe (Directory.DirectoryFacts, Directory.DirectoryFacts),
-    factArrays :: M.Map Text ArrayShape,
-    factErrTrapWrites :: S.Set Text
+    factArrays :: M.Map SourceName ArrayShape,
+    factErrTrapWrites :: S.Set SourceName
   }
 
 -- | Source-suspension output. Discoveries accumulate; they are not facts.
@@ -181,7 +188,7 @@ type role FlowFacts nominal
 
 data FlowFacts world = FlowFacts (World world) FactData
 
-data Normalization scope = forall world. Normalization (NormalizationContext scope) (FlowFacts world) Discoveries
+data Normalization scope = forall world. Normalization NormalizationContext (Place scope) (FlowFacts world) Discoveries
 
 -- | Everything the entry document supplies before its first statement.
 data FlowInput scope = FlowInput
@@ -192,7 +199,9 @@ data FlowInput scope = FlowInput
     inputDocument :: Maybe Text,
     inputDocumentName :: Text,
     inputFunctions :: S.Set Text,
-    inputReserved :: S.Set Text
+    inputReserved :: S.Set Text,
+    -- | The caller contract's variables, parsed when it was accepted.
+    inputImports :: S.Set SourceName
   }
 
 initialFlow :: FlowInput scope -> Normalization scope
@@ -200,22 +209,25 @@ initialFlow input =
   establish
     NormalizationContext
       { contextConfig = inputConfig input,
-        contextPositions = inputPositions input,
-        contextRuntimeOrigin = inputRuntimeOrigin input,
-        contextControl = inputControl input,
-        contextDirect = True,
-        contextDocument = inputDocument input,
-        contextSourceStack = [inputDocumentName input],
-        contextCommandLine = 1,
-        contextDescriptors = S.fromList [0, 1, 2],
-        contextWritableDescriptors = S.fromList [1, 2]
+        contextImports = inputImports input
+      }
+    Place
+      { placeControl = inputControl input,
+        placeDirect = True,
+        placeDocument = inputDocument input,
+        placePositions = inputPositions input,
+        placeRuntimeOrigin = inputRuntimeOrigin input,
+        placeSourceStack = [inputDocumentName input],
+        placeCommandLine = 1,
+        placeDescriptors = S.fromList [0, 1, 2],
+        placeWritableDescriptors = S.fromList [1, 2]
       }
     FactData
       { factConstants = M.singleton "IFS" " \t\n",
         factNumeric = mempty,
         factContinueNumeric = mempty,
         factBreakNumeric = mempty,
-        factVariables = initializedImports imports,
+        factVariables = initializedImports imports (inputImports input),
         factFunctions = M.keysSet (callerFunctions imports),
         factLocalFunctions = mempty,
         factResolutionFunctions = mempty,
@@ -239,71 +251,77 @@ initialFlow input =
   where
     imports = callerContract (inputConfig input)
 
-establish :: NormalizationContext scope -> FactData -> Discoveries -> Normalization scope
-establish context facts discoveries =
-  withWorld (\world -> Normalization context (FlowFacts world facts) discoveries)
+establish :: NormalizationContext -> Place scope -> FactData -> Discoveries -> Normalization scope
+establish context place facts discoveries =
+  withWorld (\world -> Normalization context place (FlowFacts world facts) discoveries)
 
 -- Private: the only way to change a normalization. Old-world evidence cannot
 -- escape this continuation into the new facts.
-transition :: (NormalizationContext scope -> NormalizationContext scope) -> (FactData -> FactData) -> (Discoveries -> Discoveries) -> Normalization scope -> Normalization scope
-transition onContext onFacts onDiscoveries (Normalization context facts discoveries) =
-  establish (onContext context) (onFacts (flowData facts)) (onDiscoveries discoveries)
+transition :: (Place scope -> Place scope) -> (FactData -> FactData) -> (Discoveries -> Discoveries) -> Normalization scope -> Normalization scope
+transition onPlace onFacts onDiscoveries (Normalization context place facts discoveries) =
+  establish context (onPlace place) (onFacts (flowData facts)) (onDiscoveries discoveries)
 
 updateFacts :: (FactData -> FactData) -> Normalization scope -> Normalization scope
 updateFacts update = transition id update id
 
--- | Rebase only the lexical context. Mutable facts retain their opaque world
--- until the next transition, independently of the new control scope.
+-- | Rebase only the control scope. Mutable facts retain their opaque world
+-- until the next transition, independently of the new scope.
 rebaseNormalization :: Control fresh -> Normalization old -> Normalization fresh
-rebaseNormalization control (Normalization context facts discoveries) =
-  Normalization (context {contextControl = control}) facts discoveries
+rebaseNormalization control (Normalization context place facts discoveries) =
+  Normalization context (place {placeControl = control}) facts discoveries
 
 flowData :: FlowFacts world -> FactData
 flowData (FlowFacts _ facts) = facts
 
 facts' :: Normalization scope -> FactData
-facts' (Normalization _ facts _) = flowData facts
+facts' (Normalization _ _ facts _) = flowData facts
 
-context' :: Normalization scope -> NormalizationContext scope
-context' (Normalization context _ _) = context
+context' :: Normalization scope -> NormalizationContext
+context' (Normalization context _ _ _) = context
+
+place' :: Normalization scope -> Place scope
+place' (Normalization _ place _ _) = place
 
 discoveries' :: Normalization scope -> Discoveries
-discoveries' (Normalization _ _ discoveries) = discoveries
+discoveries' (Normalization _ _ _ discoveries) = discoveries
 
--- Context and discovery queries.
+-- Context, place and discovery queries.
 
 nConfig :: Normalization scope -> TranslateConfig
 nConfig = contextConfig . context'
 
 nPositions :: Normalization scope -> M.Map Id (Position, Position)
-nPositions = contextPositions . context'
+nPositions = placePositions . place'
 
 nRuntimeOrigin :: Normalization scope -> Text
-nRuntimeOrigin = contextRuntimeOrigin . context'
+nRuntimeOrigin = placeRuntimeOrigin . place'
+
+nImports :: Normalization scope -> S.Set SourceName
+nImports = contextImports . context'
 
 nControl :: Normalization scope -> Control scope
-nControl = contextControl . context'
+nControl = placeControl . place'
 
 nFunction :: Normalization scope -> Maybe Text
 nFunction = Control.activeFunction . nControl
 
 nDirect :: Normalization scope -> Bool
-nDirect = contextDirect . context'
+nDirect = placeDirect . place'
 
 nDocument :: Normalization scope -> Maybe Text
-nDocument = contextDocument . context'
+nDocument = placeDocument . place'
 
 nSourceStack :: Normalization scope -> [Text]
-nSourceStack = contextSourceStack . context'
+nSourceStack = placeSourceStack . place'
 
 nCommandLine :: Normalization scope -> Int
-nCommandLine = contextCommandLine . context'
+nCommandLine = placeCommandLine . place'
 
 nDescriptors :: Normalization scope -> S.Set Int
-nDescriptors = contextDescriptors . context'
+nDescriptors = placeDescriptors . place'
 
 nWritableDescriptors :: Normalization scope -> S.Set Int
-nWritableDescriptors = contextWritableDescriptors . context'
+nWritableDescriptors = placeWritableDescriptors . place'
 
 nAllFunctions :: Normalization scope -> S.Set Text
 nAllFunctions = discoveredAllFunctions . discoveries'
@@ -316,16 +334,16 @@ nEvaluatedPrograms = discoveredEvaluatedPrograms . discoveries'
 
 -- Fact queries.
 
-knownConstant :: Normalization scope -> Text -> Maybe Text
+knownConstant :: Normalization scope -> SourceName -> Maybe Text
 knownConstant flow name = M.lookup name (factConstants (facts' flow))
 
-isNumeric :: Normalization scope -> Text -> Bool
+isNumeric :: Normalization scope -> SourceName -> Bool
 isNumeric flow name = S.member name (factNumeric (facts' flow))
 
-isInitialized :: Normalization scope -> Text -> Bool
+isInitialized :: Normalization scope -> SourceName -> Bool
 isInitialized flow name = S.member name (factVariables (facts' flow))
 
-isLocal :: Normalization scope -> Text -> Bool
+isLocal :: Normalization scope -> SourceName -> Bool
 isLocal flow name = S.member name (factLocals (facts' flow))
 
 -- | Every local binding is initialized, so no global fallback is observable.
@@ -353,10 +371,10 @@ dependenciesCurrent flow name =
       | definition == AbsentDefinition = M.notMember dependency definitions && not (S.member dependency (nAllFunctions flow))
       | otherwise = M.lookup dependency definitions == Just definition
 
-isArray :: Normalization scope -> Text -> Bool
+isArray :: Normalization scope -> SourceName -> Bool
 isArray flow name = M.member name (factArrays (facts' flow))
 
-isDenseArray :: Normalization scope -> Text -> Bool
+isDenseArray :: Normalization scope -> SourceName -> Bool
 isDenseArray flow name = case M.lookup name (factArrays (facts' flow)) of
   Just (DenseArray _) -> True
   _ -> False
@@ -380,11 +398,20 @@ entryContext flow =
   let facts = facts' flow
    in P.SourceEntryContext (factDefinitions facts) (factVariables facts) (factConstants facts) (factArrays facts) (factLocals facts) (factNumeric facts) (factDirectoryFacts facts)
 
-initializedImports :: CallerContract -> S.Set Text
-initializedImports = M.keysSet . M.filter (\(ScalarBinding access _ _) -> access /= OutputBinding) . callerVariables
+-- | The imported variables that hold a value when the program starts.
+initializedImports :: CallerContract -> S.Set SourceName -> S.Set SourceName
+initializedImports contract = S.filter (maybe False readable . callerVariable contract)
+  where
+    readable (ScalarBinding access _ _) = access /= OutputBinding
 
-resolutionVariables :: [Text]
+callerVariable :: CallerContract -> SourceName -> Maybe VariableContract
+callerVariable contract name = M.lookup (sourceNameText name) (callerVariables contract)
+
+resolutionVariables :: [SourceName]
 resolutionVariables = ["PATH", "CDPATH", "HOME", "OLDPWD"]
+
+affectsResolution :: S.Set SourceName -> Bool
+affectsResolution written = any (`S.member` written) resolutionVariables
 
 -- Binding transitions.
 
@@ -400,13 +427,13 @@ data ScalarFact = ScalarFact
 
 data Assignment
   = -- | A scalar write whose value facts are known.
-    AssignScalar Locality Text ScalarFact
+    AssignScalar Locality SourceName ScalarFact
   | -- | A fresh local declaration without a value: empty and numeric.
-    DeclareUnsetLocal Text
+    DeclareUnsetLocal SourceName
   | -- | A declaration that keeps the binding's current value.
-    DeclareAttribute Locality Text
+    DeclareAttribute Locality SourceName
   | -- | A whole-array construction or read with a dense shape.
-    AssignDenseArray Text DenseLength
+    AssignDenseArray SourceName DenseLength
 
 assign :: Assignment -> Normalization scope -> Normalization scope
 assign assignment = updateFacts $ \facts -> case assignment of
@@ -429,7 +456,7 @@ assign assignment = updateFacts $ \facts -> case assignment of
     bindLocal LocalBinding name facts = facts {factLocals = S.insert name (factLocals facts)}
     resolutionWrite name facts = facts {factResolutionStable = factResolutionStable facts && name `notElem` resolutionVariables}
 
-denseArray :: Text -> DenseLength -> FactData -> FactData
+denseArray :: SourceName -> DenseLength -> FactData -> FactData
 denseArray name size facts =
   facts
     { factArrays = M.insert name (DenseArray size) (factArrays facts),
@@ -439,26 +466,27 @@ denseArray name size facts =
     }
 
 -- | Unset bindings expand to the empty string, which arithmetic reads as zero.
-unsetBindings :: [Text] -> Normalization scope -> Normalization scope
+unsetBindings :: [SourceName] -> Normalization scope -> Normalization scope
 unsetBindings names = updateFacts $ \facts ->
   facts
     { factConstants = foldr M.delete (factConstants facts) names,
       factNumeric = factNumeric facts <> S.fromList names,
       factArrays = foldr M.delete (factArrays facts) names,
       factVariables = factVariables facts S.\\ S.fromList names,
-      factResolutionStable = factResolutionStable facts && not (any (`elem` resolutionVariables) names)
+      factResolutionStable = factResolutionStable facts && not (affectsResolution (S.fromList names))
     }
 
 -- | The named bindings may hold any value written on some path.
-forgetConstants :: S.Set Text -> Normalization scope -> Normalization scope
+forgetConstants :: S.Set SourceName -> Normalization scope -> Normalization scope
 forgetConstants names = updateFacts (\facts -> facts {factConstants = M.withoutKeys (factConstants facts) names})
 
 -- | Temporary command bindings end with the command; their entry facts return.
-leaveTemporaryBindings :: S.Set Text -> Bool -> Normalization before -> Normalization scope -> Normalization scope
-leaveTemporaryBindings names resolutionWrites before after =
+-- Writes made while expanding their values outlive them.
+leaveTemporaryBindings :: S.Set SourceName -> S.Set SourceName -> Normalization before -> Normalization scope -> Normalization scope
+leaveTemporaryBindings names written before after =
   let old = facts' before
       new = facts' after
-      restoreMap :: M.Map Text a -> M.Map Text a -> M.Map Text a
+      restoreMap :: M.Map SourceName a -> M.Map SourceName a -> M.Map SourceName a
       restoreMap oldMap newMap = M.restrictKeys oldMap names <> M.withoutKeys newMap names
       restoreSet oldSet newSet = (oldSet `S.intersection` names) <> (newSet S.\\ names)
    in updateFacts
@@ -468,7 +496,7 @@ leaveTemporaryBindings names resolutionWrites before after =
                 factNumeric = restoreSet (factNumeric old) (factNumeric new),
                 factArrays = restoreMap (factArrays old) (factArrays new),
                 factVariables = restoreSet (factVariables old) (factVariables new),
-                factResolutionStable = factResolutionStable old && not resolutionWrites
+                factResolutionStable = factResolutionStable old && not (affectsResolution written)
               }
         )
         after
@@ -481,14 +509,14 @@ defineFunction name definition = updateFacts $ \facts ->
       factDefinitions = M.insert name definition (factDefinitions facts)
     }
 
-reserveName :: Text -> Normalization scope -> Normalization scope
-reserveName name = transition id id (\discoveries -> discoveries {discoveredReserved = S.insert name (discoveredReserved discoveries)})
+reserveName :: SourceName -> Normalization scope -> Normalization scope
+reserveName name = transition id id (\discoveries -> discoveries {discoveredReserved = S.insert (sourceNameText name) (discoveredReserved discoveries)})
 
 -- Invalidation.
 
 -- | Effects an imported function declares beyond an owned function body.
 data CallEffects = CallEffects
-  { callResolutionWrites :: Bool,
+  { callWrites :: S.Set SourceName,
     callDirectoryWrites :: DirectoryPermissions
   }
 
@@ -502,7 +530,7 @@ invalidate :: Invalidation -> Normalization scope -> Normalization scope
 invalidate invalidation flow = case invalidation of
   AfterFunctionCall name effects ->
     let facts = facts' flow
-        resolution = S.member name (factResolutionFunctions facts) || callResolutionWrites effects
+        resolution = S.member name (factResolutionFunctions facts) || affectsResolution (callWrites effects)
         writes access = access `elem` [WriteDirectory, ReadWriteDirectory]
         directory = callDirectoryWrites effects
         afterImport current =
@@ -544,14 +572,14 @@ recordExternalDispatch name = updateFacts (\facts -> facts {factCurrentDependenc
 
 -- | Directory outcomes describe only the statement that produced them.
 beginStatement :: Int -> Normalization scope -> Normalization scope
-beginStatement line = transition (\context -> context {contextCommandLine = line}) (\facts -> facts {factDirectoryOutcomes = Nothing}) id
+beginStatement line = transition (\place -> place {placeCommandLine = line}) (\facts -> facts {factDirectoryOutcomes = Nothing}) id
 
 -- | Code that may not run, or may run out of order, is not a direct body.
 enterNested :: Normalization scope -> Normalization scope
-enterNested = transition (\context -> context {contextDirect = False}) id id
+enterNested = transition (\place -> place {placeDirect = False}) id id
 
 leaveNested :: Normalization before -> Normalization scope -> Normalization scope
-leaveNested before = transition (\context -> context {contextDirect = nDirect before}) id id
+leaveNested before = transition (\place -> place {placeDirect = nDirect before}) id id
 
 data DescriptorEvent
   = DescriptorClosed Int
@@ -562,19 +590,19 @@ data DescriptorEvent
 recordDescriptor :: DescriptorEvent -> Normalization scope -> Normalization scope
 recordDescriptor event = transition update id id
   where
-    update context =
-      let open = contextDescriptors context
-          writable = contextWritableDescriptors context
+    update place =
+      let open = placeDescriptors place
+          writable = placeWritableDescriptors place
        in case event of
-            DescriptorClosed descriptor -> context {contextDescriptors = S.delete descriptor open, contextWritableDescriptors = S.delete descriptor writable}
-            DescriptorDuplicated descriptor target -> context {contextDescriptors = S.insert descriptor open, contextWritableDescriptors = (if S.member target writable then S.insert else S.delete) descriptor writable}
-            DescriptorOpened descriptor isWritable -> context {contextDescriptors = S.insert descriptor open, contextWritableDescriptors = (if isWritable then S.insert else S.delete) descriptor writable}
+            DescriptorClosed descriptor -> place {placeDescriptors = S.delete descriptor open, placeWritableDescriptors = S.delete descriptor writable}
+            DescriptorDuplicated descriptor target -> place {placeDescriptors = S.insert descriptor open, placeWritableDescriptors = (if S.member target writable then S.insert else S.delete) descriptor writable}
+            DescriptorOpened descriptor isWritable -> place {placeDescriptors = S.insert descriptor open, placeWritableDescriptors = (if isWritable then S.insert else S.delete) descriptor writable}
 
 -- | Redirections end with their statement. A fallible open may skip it.
 leaveRedirect :: Bool -> Normalization scope -> Normalization scope -> Normalization scope
 leaveRedirect fallible before after =
   transition
-    (\context -> context {contextDescriptors = nDescriptors before, contextWritableDescriptors = nWritableDescriptors before})
+    (\place -> place {placeDescriptors = nDescriptors before, placeWritableDescriptors = nWritableDescriptors before})
     id
     id
     (if fallible then joinFlow before after else after)
@@ -583,7 +611,7 @@ leaveRedirect fallible before after =
 
 data LoopKind
   = ConditionLoop
-  | ForInLoop Text Bool
+  | ForInLoop SourceName Bool
   | ArithmeticLoop
 
 -- | Mint the owned target and clear only the new depth's edge facts together.
@@ -591,7 +619,7 @@ data LoopKind
 enterLoop :: LoopTarget scope -> LoopKind -> Normalization scope -> Normalization scope
 enterLoop target kind =
   transition
-    (\context -> context {contextDirect = False})
+    (\place -> place {placeDirect = False})
     ( \facts ->
         let edges = facts {factBreakNumeric = M.delete key (factBreakNumeric facts), factContinueNumeric = M.delete key (factContinueNumeric facts), factConstants = mempty}
          in case kind of
@@ -654,28 +682,45 @@ data BodyKind
   | -- | A child runs in its own process with a snapshot of the facts.
     ChildBody
   | -- | A trap handler runs at an unknown point; its text is the document.
-    HandlerBody Text (M.Map Id (Position, Position))
+    HandlerBody DocumentText
   | -- | A sourced document runs inline with its own origin and name.
     SourcedBody SourcedDocument
   | -- | Proved eval text runs inline as its own document.
-    EvalBody Text (M.Map Id (Position, Position)) (S.Set Text) (S.Set Text)
+    EvalBody DocumentText DocumentNames
 
--- | Document, positions, runtime origin, document name, its function names
--- and its reserved names.
-data SourcedDocument = SourcedDocument Text (M.Map Id (Position, Position)) Text Text (S.Set Text) (S.Set Text)
+-- | A body's own source text and where its tokens stand in it.
+data DocumentText = DocumentText
+  { documentText :: Text,
+    documentPositions :: M.Map Id (Position, Position)
+  }
+
+-- | Names a document adds to the program's discoveries.
+data DocumentNames = DocumentNames
+  { documentFunctions :: S.Set Text,
+    documentReserved :: S.Set Text
+  }
+
+data SourcedDocument = SourcedDocument
+  { sourcedText :: DocumentText,
+    sourcedNames :: DocumentNames,
+    -- | The path that runtime messages report.
+    sourcedOrigin :: Text,
+    -- | The path that identifies the file on the source stack.
+    sourcedPath :: Text
+  }
 
 enterBody :: BodyKind -> Normalization scope -> Normalization scope
 enterBody kind flow = case kind of
   FunctionBody ->
     let cfg = nConfig flow
      in transition
-          (\context -> context {contextDirect = True})
+          (\place -> place {placeDirect = True})
           ( \facts ->
               facts
                 { factConstants = mempty,
                   factNumeric = mempty,
                   factArrays = M.map (const UnknownArray) (factArrays facts),
-                  factVariables = if entryMode cfg == Sourceable then initializedImports (callerContract cfg) else factVariables facts,
+                  factVariables = if entryMode cfg == Sourceable then initializedImports (callerContract cfg) (nImports flow) else factVariables facts,
                   factLocals = mempty,
                   factContinueNumeric = mempty,
                   factBreakNumeric = mempty,
@@ -685,25 +730,28 @@ enterBody kind flow = case kind of
           )
           id
           flow
-  ChildBody -> transition (\context -> context {contextDirect = True}) (\facts -> facts {factErrTrapWrites = mempty}) id flow
-  HandlerBody handler positions ->
+  ChildBody -> transition (\place -> place {placeDirect = True}) (\facts -> facts {factErrTrapWrites = mempty}) id flow
+  HandlerBody document ->
     transition
-      (\context -> context {contextPositions = positions, contextDocument = Just handler, contextDirect = False})
+      (\place -> (standIn document place) {placeDirect = False})
       (\facts -> facts {factConstants = mempty, factNumeric = mempty, factArrays = M.map (const UnknownArray) (factArrays facts), factErrTrapWrites = mempty})
-      (\discoveries -> discoveries {discoveredEvaluatedPrograms = handler : discoveredEvaluatedPrograms discoveries})
+      (discoverProgram document)
       flow
-  SourcedBody (SourcedDocument document positions origin name functions reserved) ->
+  SourcedBody document ->
     transition
-      (\context -> context {contextDocument = Just document, contextPositions = positions, contextRuntimeOrigin = origin, contextSourceStack = contextSourceStack context <> [name]})
+      (\place -> (standIn (sourcedText document) place) {placeRuntimeOrigin = sourcedOrigin document, placeSourceStack = placeSourceStack place <> [sourcedPath document]})
       (\facts -> facts {factSourceReturns = mempty})
-      (\discoveries -> discoveries {discoveredAllFunctions = discoveredAllFunctions discoveries <> functions, discoveredReserved = discoveredReserved discoveries <> reserved})
+      (discoverNames (sourcedNames document))
       flow
-  EvalBody source positions functions reserved ->
-    transition
-      (\context -> context {contextDocument = Just source, contextPositions = positions})
-      id
-      (\discoveries -> discoveries {discoveredEvaluatedPrograms = source : discoveredEvaluatedPrograms discoveries, discoveredAllFunctions = discoveredAllFunctions discoveries <> functions, discoveredReserved = discoveredReserved discoveries <> reserved})
-      flow
+  EvalBody document names -> transition (standIn document) id (discoverNames names . discoverProgram document) flow
+  where
+    standIn document place = place {placeDocument = Just (documentText document), placePositions = documentPositions document}
+    discoverProgram document discoveries = discoveries {discoveredEvaluatedPrograms = documentText document : discoveredEvaluatedPrograms discoveries}
+    discoverNames names discoveries =
+      discoveries
+        { discoveredAllFunctions = discoveredAllFunctions discoveries <> documentFunctions names,
+          discoveredReserved = discoveredReserved discoveries <> documentReserved names
+        }
 
 -- | The caller's facts continue; the body contributes its summary.
 leaveFunction :: Text -> P.ScopedBody Control.FunctionRootKind -> Normalization before -> Normalization after -> Normalization before
@@ -730,7 +778,7 @@ leaveChild before after =
   transition id (\facts -> facts {factCurrentDependencies = factCurrentDependencies facts <> factCurrentDependencies (facts' after)}) (keepReserved after) before
 
 -- | ERR handlers contribute their possible writes to later invalidation.
-leaveHandler :: S.Set Text -> Normalization before -> Normalization after -> Normalization before
+leaveHandler :: S.Set SourceName -> Normalization before -> Normalization after -> Normalization before
 leaveHandler writes before after =
   transition id (\facts -> facts {factErrTrapWrites = factErrTrapWrites facts <> writes}) (keepReserved after) before
 
@@ -743,7 +791,7 @@ leaveSource :: Normalization before -> Normalization after -> Normalization befo
 leaveSource before after =
   let joined = foldl' joinSourceExit after (factSourceReturns (facts' after))
    in transition
-        (\context -> context {contextDocument = nDocument before, contextPositions = nPositions before, contextRuntimeOrigin = nRuntimeOrigin before, contextSourceStack = nSourceStack before})
+        (\place -> place {placeDocument = nDocument before, placePositions = nPositions before, placeRuntimeOrigin = nRuntimeOrigin before, placeSourceStack = nSourceStack before})
         (\facts -> facts {factSourceReturns = factSourceReturns (facts' before)})
         id
         (rebaseNormalization (nControl before) joined)
@@ -751,9 +799,7 @@ leaveSource before after =
 joinSourceExit :: Normalization scope -> P.SourceEntryContext -> Normalization scope
 joinSourceExit flow exit =
   let facts = facts' flow
-      shared :: (Eq a) => M.Map Text a -> M.Map Text a -> M.Map Text a
-      shared = M.mergeWithKey (\_ a b -> if a == b then Just a else Nothing) (const mempty) (const mempty)
-      definitions = shared (factDefinitions facts) (P.sourceEntryDefinitions exit)
+      definitions = agreeing (factDefinitions facts) (P.sourceEntryDefinitions exit)
       names = M.keysSet definitions
    in updateFacts
         ( \current ->
@@ -762,7 +808,7 @@ joinSourceExit flow exit =
                 factFunctions = factFunctions facts `S.intersection` names,
                 factLocalFunctions = factLocalFunctions facts `S.intersection` names,
                 factFunctionBodies = M.restrictKeys (factFunctionBodies facts) names,
-                factConstants = shared (factConstants facts) (P.sourceEntryConstants exit),
+                factConstants = agreeing (factConstants facts) (P.sourceEntryConstants exit),
                 factArrays = joinArrayShapes (factArrays facts) (P.sourceEntryArrays exit),
                 factVariables = factVariables facts `S.intersection` P.sourceEntryVariables exit,
                 factLocals = factLocals facts `S.intersection` P.sourceEntryLocals exit,
@@ -773,17 +819,21 @@ joinSourceExit flow exit =
         )
         flow
 
+-- | The entries on which both paths agree.
+agreeing :: (Ord key, Eq value) => M.Map key value -> M.Map key value -> M.Map key value
+agreeing = M.mergeWithKey (\_ left right -> if left == right then Just left else Nothing) (const mempty) (const mempty)
+
 -- | Eval text ran inline; its facts continue under the caller's document.
 leaveEval :: Normalization before -> Normalization scope -> Normalization scope
 leaveEval before =
   transition
-    (\context -> context {contextDocument = nDocument before, contextPositions = nPositions before, contextCommandLine = nCommandLine before})
+    (\place -> place {placeDocument = nDocument before, placePositions = nPositions before, placeCommandLine = nCommandLine before})
     id
     (\discoveries -> discoveries {discoveredEvaluatedPrograms = nEvaluatedPrograms before})
 
 -- | Case arms may fall through or retest, so no arm's constant is definite.
 leaveCase :: Normalization before -> Normalization scope -> Normalization scope
-leaveCase before = transition (\context -> context {contextDirect = nDirect before}) (\facts -> facts {factConstants = mempty}) id
+leaveCase before = transition (\place -> place {placeDirect = nDirect before}) (\facts -> facts {factConstants = mempty}) id
 
 recordSourceReturn :: Normalization scope -> Normalization scope
 recordSourceReturn flow = updateFacts (\facts -> facts {factSourceReturns = S.insert (entryContext flow) (factSourceReturns facts)}) flow
@@ -825,7 +875,7 @@ invertOutcome = updateFacts (\facts -> facts {factDirectoryOutcomes = fmap (\(su
 selectArithmeticSuccess :: Normalization scope -> Normalization scope -> Normalization scope
 selectArithmeticSuccess success = updateFacts (\facts -> facts {factNumeric = factNumeric (facts' success), factVariables = factVariables (facts' success)})
 
--- | Join two possible flows. The context and identity facts of the first
+-- | Join two possible flows. The place and identity facts of the first
 -- continue; the second contributes only what is definite on both paths.
 joinFlow :: Normalization before -> Normalization after -> Normalization before
 joinFlow before after =
@@ -835,7 +885,7 @@ joinFlow before after =
         id
         ( \facts ->
             facts
-              { factConstants = M.mergeWithKey (\_ a b -> if a == b then Just a else Nothing) (const mempty) (const mempty) (factConstants left) (factConstants right),
+              { factConstants = agreeing (factConstants left) (factConstants right),
                 factArrays = joinArrayShapes (factArrays left) (factArrays right),
                 factErrTrapWrites = factErrTrapWrites left <> factErrTrapWrites right,
                 factVariables = factVariables left `S.intersection` factVariables right,
@@ -853,36 +903,51 @@ joinFlow before after =
         (keepReserved after)
         before
 
--- Dense array proofs.
+-- Dense arrays.
 
-withNormalizationFacts :: Normalization scope -> (forall world. FlowFacts world -> result) -> result
-withNormalizationFacts (Normalization _ facts _) consume = consume facts
+data DenseWrite
+  = -- | Write one element of the proved range, or the one just past it.
+    WriteElement Int
+  | AppendElements Natural
+  deriving stock (Eq, Show)
+
+data DenseFailure
+  = -- | The array has no proved dense shape here.
+    UnprovedShape
+  | -- | The write would leave a gap.
+    SparseWrite
+  deriving stock (Eq, Show)
 
 -- | Evidence is minted only by a lookup on the current opaque fact owner.
 -- Reading an unindexed shape cannot manufacture a world proof.
 type role DenseProof nominal
 
-data DenseProof (world :: Type) = DenseProof Text DenseLength
+data DenseProof (world :: Type) = DenseProof SourceName DenseLength
 
 -- A checked change retains the fact world and binding identity until applied.
 type role DenseUpdate nominal
 
-data DenseUpdate (world :: Type) = DenseUpdate Text DenseLength
+data DenseUpdate (world :: Type) = DenseUpdate SourceName DenseLength
 
-lookupDense :: FlowFacts world -> Text -> Maybe (DenseProof world)
+lookupDense :: FlowFacts world -> SourceName -> Maybe (DenseProof world)
 lookupDense (FlowFacts _ facts) name = case M.lookup name (factArrays facts) of
   Just (DenseArray size) -> Just (DenseProof name size)
   _ -> Nothing
 
-writeDenseAt :: FlowFacts world -> DenseProof world -> Int -> Maybe (DenseUpdate world)
-writeDenseAt _ (DenseProof name size) offset = DenseUpdate name <$> writeDense size offset
+proveWrite :: DenseWrite -> DenseProof world -> Maybe (DenseUpdate world)
+proveWrite write (DenseProof name size) =
+  DenseUpdate name <$> case write of
+    WriteElement offset -> writeDense size offset
+    AppendElements count -> Just (appendDense size count)
 
-appendDenseBy :: FlowFacts world -> DenseProof world -> Natural -> DenseUpdate world
-appendDenseBy _ (DenseProof name size) count = DenseUpdate name (appendDense size count)
+applyDense :: FlowFacts world -> DenseUpdate world -> FactData
+applyDense (FlowFacts _ facts) (DenseUpdate name size) = denseArray name size facts
 
--- | Prove and apply in one world, then establish a fresh world. No unindexed
--- length or saved update can be transplanted after a mutation or callback.
-transitionDense :: (forall world. FlowFacts world -> Either failure (DenseUpdate world)) -> Normalization scope -> Either failure (Normalization scope)
-transitionDense prove flow@(Normalization _ facts _) = do
-  DenseUpdate name size <- prove facts
-  pure (updateFacts (denseArray name size) flow)
+-- | Prove and apply a write in one world, then establish a fresh world. No
+-- caller holds a proof, a length or a pending update, so none can outlive a
+-- mutation or callback.
+updateDense :: SourceName -> DenseWrite -> Normalization scope -> Either DenseFailure (Normalization scope)
+updateDense name write (Normalization context place facts discoveries) = do
+  proof <- maybeToRight UnprovedShape (lookupDense facts name)
+  update <- maybeToRight SparseWrite (proveWrite write proof)
+  pure (establish context place (applyDense facts update) discoveries)
