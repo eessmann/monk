@@ -4,11 +4,13 @@ Use standalone devenv 2.3.1 or newer. `devenv.yaml` declares
 `github:input-output-hk/haskell.nix`, `github:NixOS/nixpkgs/nixos-unstable`,
 and `github:oxalica/rust-overlay`.
 Exact revisions belong in `devenv.lock`, including the independently locked tool
-and reference package sets. haskell.nix's nested `nixpkgs` input follows the root
-`nixpkgs` input. `follows: nixpkgs` names that input; the branch belongs in its URL,
-not in a `follows: nixpkgs/nixos-unstable` path.
+and reference package sets. `nixpkgs-haskell` follows
+haskell.nix's own `nixpkgs-unstable`, the revision its binary cache is built
+from. Do not point haskell.nix at the root `nixpkgs`: GHC then misses the cache
+and compiles from source. The cache only holds the newest release of each GHC
+series.
 `cabal.project` supplies the shared Hackage index-state and development flags.
-The default compiler is GHC 9.14.1; compatibility uses GHC 9.12.2.
+The default compiler is GHC 9.14.1; compatibility uses GHC 9.12.4.
 The explicit haskell.nix imports for development and the release verifier inherit
 devenv's `allow_unfree` policy. Without that propagation, newer nixpkgs rejects
 the GHC toolchain bootstrap's unknown license metadata even when the project
@@ -43,7 +45,7 @@ devenv shell -- monk-sdist
 devenv shell -- monk-rust-build
 devenv shell -- monk-rust-test
 devenv shell -- monk-rust-quality
-devenv -O monk.compiler:string ghc9122 shell -- monk-build
+devenv -O monk.compiler:string ghc9124 shell -- monk-build
 devenv -O monk.fishChannel:string moving shell -- monk-integration
 ```
 
@@ -65,8 +67,8 @@ Update `rust-overlay` separately when changing the Rust toolchain; verify the
 new manifest has every configured component and target before changing the
 toolchain file. `bash scripts/generate-abi-metadata.sh --check` verifies that
 the Haskell and Rust ABI constants match `protocol/abi2.tsv`.
-Check IOG cache availability after changing the compiler package set: following
-the root nixpkgs does not guarantee it matches haskell.nix's tested revision.
+Check IOG cache availability after updating `haskell-nix` or changing compiler
+versions.
 CI reads its standalone devenv bootstrap revision from the `nixpkgs-tools` lock
 node so the workflow does not duplicate a commit pin.
 

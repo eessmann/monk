@@ -2,9 +2,10 @@
 inputs:
   haskell-nix:
     url: github:input-output-hk/haskell.nix
-    inputs:
-      nixpkgs:
-        follows: nixpkgs
+  # The nixpkgs revision haskell.nix tests and caches. Any other revision makes
+  # every fresh machine compile GHC from source.
+  nixpkgs-haskell:
+    follows: haskell-nix/nixpkgs-unstable
   nixpkgs:
     url: github:NixOS/nixpkgs/nixos-unstable
   nixpkgs-tools:

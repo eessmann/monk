@@ -188,7 +188,7 @@ runDirectOutput ctx = do
           target = directory </> "input.fish"
       forM_ ["printf x", "echo x", "printf ''", "echo -n", "printf '%s' $'\\xff'", "echo 'a b'"] $ \body -> do
         _ <- writeScript source body
-        translated <- invokeWith translator [source, "--strict"] "" Nothing (Just env) 15000000
+        translated <- invokeWith translator [source, "--strict", "--runtime", runtime ctx] "" Nothing (Just env) 15000000
         check "translate direct writer" (code translated == 0)
         B.writeFile target (processStdout translated)
         forM_ [7, 5, 1] $ \mask -> do

@@ -194,7 +194,8 @@
         "hpc-coveralls": "hpc-coveralls",
         "iserv-proxy": "iserv-proxy",
         "nixpkgs": [
-          "nixpkgs"
+          "haskell-nix",
+          "nixpkgs-unstable"
         ],
         "nixpkgs-2305": "nixpkgs-2305",
         "nixpkgs-2311": "nixpkgs-2311",
@@ -707,6 +708,10 @@
         "devenv": "devenv",
         "haskell-nix": "haskell-nix",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-haskell": [
+          "haskell-nix",
+          "nixpkgs-unstable"
+        ],
         "nixpkgs-reference": "nixpkgs-reference",
         "nixpkgs-tools": "nixpkgs-tools",
         "rust-overlay": "rust-overlay"

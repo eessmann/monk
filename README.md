@@ -11,7 +11,7 @@ defects and unverified platforms.
 ## Build and translate
 
 Use the pinned devenv project (GHC 9.14.1 by default, with a
-GHC 9.12.2 compatibility lane, Cabal 3.16.1, and the locked Rust nightly). See [dependency and packaging
+GHC 9.12.4 compatibility lane, Cabal 3.16.1, and the locked Rust nightly). See [dependency and packaging
 commands](nix/README.md), including the devenv MCP launch configuration:
 
 ```bash

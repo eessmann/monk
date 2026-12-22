@@ -27,7 +27,7 @@ let
     doCheck = false;
     RUSTFLAGS = "-Zon-broken-pipe=inherit";
   };
-  hostPkgs = import inputs.nixpkgs {
+  hostPkgs = import inputs.nixpkgs-haskell {
     system = buildSystem;
     config = inputs.haskell-nix.config // { inherit allowUnfree; };
     overlays = [ inputs.haskell-nix.overlay ];

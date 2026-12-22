@@ -1,7 +1,7 @@
 { pkgs, lib, inputs, config, ... }:
 let
-  # Share the lock-resolved root nixpkgs with haskell.nix's overlay.
-  hp = import inputs.nixpkgs {
+  # Use the nixpkgs revision that haskell.nix caches its compilers for.
+  hp = import inputs.nixpkgs-haskell {
     system = pkgs.stdenv.hostPlatform.system;
     config = inputs.haskell-nix.config // {
       # Explicit imports do not inherit devenv.yaml's package policy.
@@ -25,9 +25,9 @@ in {
     description = "Reference Fish 4.6.0 or the moving version locked by nixpkgs-tools.";
   };
   options.monk.compiler = lib.mkOption {
-    type = lib.types.enum [ "ghc9141" "ghc9122" ];
+    type = lib.types.enum [ "ghc9141" "ghc9124" ];
     default = "ghc9141";
-    description = "The pinned haskell.nix compiler; ghc9122 is the compatibility lane.";
+    description = "The pinned haskell.nix compiler; ghc9124 is the compatibility lane.";
   };
   config = {
     inputsFrom = [ haskellShell ];
