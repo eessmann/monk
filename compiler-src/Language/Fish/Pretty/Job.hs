@@ -10,8 +10,7 @@ module Language.Fish.Pretty.Job
 where
 
 import Data.List.NonEmpty qualified as NE
-import Language.Fish.AST
-import Language.Fish.DSL.Name (identifierText)
+import Language.Fish.DSL.Internal
 import Prettyprinter
 import Prelude hiding (group)
 

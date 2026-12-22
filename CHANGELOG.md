@@ -16,6 +16,7 @@ The changelog is available [on GitHub][2].
 * Fold and batch proved arithmetic, intern helper implementations and remove
   unused state before admission. Expose structural materialization statistics;
   preserve child scripts structurally until rendering.
+* Remove the `Monk.AST` re-export module; import `Language.Fish.DSL` instead.
 
 * Replace the best-effort translator with one private semantic and admitted
   materialization pipeline. Unsupported inputs return diagnostics without

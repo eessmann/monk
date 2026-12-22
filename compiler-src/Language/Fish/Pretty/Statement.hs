@@ -10,7 +10,7 @@ module Language.Fish.Pretty.Statement
 where
 
 import Data.Text qualified as T
-import Language.Fish.AST
+import Language.Fish.DSL.Internal
 import Language.Fish.Pretty.Command (prettyFishCommandWith)
 import Prettyprinter
 import Prettyprinter.Render.Text (renderStrict)

@@ -111,9 +111,11 @@ mutation and unsupported nonlocal exits are initially excluded.
 `translationDiagnostics`, `translationRuntimeRequirements`,
 `translationExecutionStrategy`, and
 `renderTranslation` to inspect it. They are ordinary functions, so record
-updates cannot forge a new result. General `Monk.AST` / `Language.Fish.DSL`
-construction remains supported, but arbitrary scripts cannot become certified
-translation products. Source graph and output bundle consumers use
+updates cannot forge a new result. General `Language.Fish.DSL` construction
+remains supported, but arbitrary scripts cannot become certified translation
+products. The `Monk.AST` module is removed: it only re-exported
+`Language.Fish.DSL`, so replace `import Monk.AST` with
+`import Language.Fish.DSL`. Source graph and output bundle consumers use
 inspection accessors and authoritative planners on the same principle.
 
 Diagnostics have parse, translate, source and output phases. `PhaseRuntime`

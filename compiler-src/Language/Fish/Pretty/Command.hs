@@ -10,8 +10,7 @@ module Language.Fish.Pretty.Command
 where
 
 import Data.List.NonEmpty qualified as NE
-import Language.Fish.AST
-import Language.Fish.DSL.Name (identifierText)
+import Language.Fish.DSL.Internal
 import Language.Fish.Pretty.Expr (escapeFishString, prettyFishExprWith)
 import Language.Fish.Pretty.Job
   ( prettyJobConjunctionWith,

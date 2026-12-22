@@ -10,7 +10,7 @@ module Language.Fish.Pretty.Redirect
   )
 where
 
-import Language.Fish.AST
+import Language.Fish.DSL.Internal
 import Language.Fish.Pretty.Expr (escapeFishString)
 import Prettyprinter
 

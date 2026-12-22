@@ -1,6 +1,6 @@
 module UpdateResult where
 
-import Monk.AST (script)
+import Language.Fish.DSL (script)
 import Monk.Translation
 
 forge :: TranslationResult -> TranslationResult

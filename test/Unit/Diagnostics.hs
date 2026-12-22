@@ -5,7 +5,7 @@ module Unit.Diagnostics
   )
 where
 
-import Monk.AST (SourcePos (..), SourceRange (..))
+import Language.Fish.DSL (SourcePos (..), SourceRange (..))
 import Monk.Diagnostics
   ( DiagnosticCounts (..),
     renderDiagnostic,

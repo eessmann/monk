@@ -7,9 +7,9 @@ where
 
 import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
+import Language.Fish.DSL hiding (stdout)
+import Language.Fish.DSL qualified as AST
 import Language.Fish.DSL.Internal qualified as Internal
-import Monk.AST hiding (stdout)
-import Monk.AST qualified as AST
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit as H
 import TestSupport

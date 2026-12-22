@@ -4,8 +4,8 @@
 module Positive (inspectResult, inspectGraph, inspectBundle, inspectRuntime, ordinaryScript, redirectedBlock, backgroundCommand) where
 
 import Data.List.NonEmpty (NonEmpty (..))
+import Language.Fish.DSL (Script, script)
 import qualified Language.Fish.DSL as Fish
-import Monk.AST (Script, script)
 import Monk.Output (NativeRuntimeImage, OutputBundle, bundleUserFiles, nativeImageABI)
 import Monk.Source (SourceGraph, sourceRoot)
 import Monk.Translation (TranslationResult, translationScript)

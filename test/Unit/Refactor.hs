@@ -14,7 +14,7 @@ unitRefactorTests =
         forM_ ["compiler-src/Language/Fish/Translator.hs", "compiler-src/Language/Fish/Inline.hs", "compiler-src/Language/Fish/Translator/Hoist.hs", "compiler-src/Language/Fish/Translator/Commands/CommandTokens.hs"] $ \path -> do
           present <- doesFileExist path
           H.assertBool ("superseded semantic owner remains: " <> path) (not present),
-      H.testCase "materialization does not lower raw AST or walk ShellCheck tokens" $ do
+      H.testCase "materialization does not reach the renderer or walk ShellCheck tokens" $ do
         files <- collectHsFiles "compiler-src/Language/Fish/Translator"
         forM_ files $ \path -> do
           contents <- source path
@@ -22,7 +22,14 @@ unitRefactorTests =
           H.assertEqual
             ("forbidden materializer import: " <> path)
             []
-            (filter (\name -> any (`underModule` name) ["Language.Fish.AST", "Language.Fish.DSL.Lower", "ShellCheck.AST"]) imports),
+            (filter (\name -> any (`underModule` name) ["Language.Fish.Pretty", "ShellCheck.AST"]) imports),
+      H.testCase "renderer consumes the canonical structural DSL directly" $ do
+        files <- collectHsFiles "compiler-src/Language/Fish/Pretty"
+        H.assertBool "missing renderer modules" (not (null files))
+        forM_ files $ \path -> do
+          contents <- source path
+          let imports = mapMaybe importedModule (T.lines contents)
+          H.assertBool ("renderer bypasses canonical DSL: " <> path) ("Language.Fish.DSL.Internal" `elem` imports),
       H.testCase "semantic plan owns meaning without executable parser nodes" $ do
         contents <- source "compiler-src/Language/Bash/Plan.hs"
         H.assertBool "raw parser token import in semantic plan" (not ("import ShellCheck" `T.isInfixOf` contents))
@@ -36,19 +43,19 @@ unitRefactorTests =
         contents <- source "compiler-src/Language/Fish/DSL.hs"
         let exports = fst (T.breakOn "\nwhere" contents)
         H.assertEqual "unsafe public DSL export" [] (filter (`T.isInfixOf` exports) ["Unsafe", "lower"]),
-      H.testCase "structural DSL nodes do not embed the private renderer AST" $ do
+      H.testCase "structural DSL nodes do not depend on the private renderer" $ do
         contents <- source "compiler-src/Language/Fish/DSL/Internal.hs"
         H.assertEqual
-          "raw AST embedded in structural DSL"
+          "renderer dependency in structural DSL"
           []
-          (filter (`T.isInfixOf` contents) ["import Language.Fish.AST", "Raw.Fish", "UnsafeExpr", "UnsafeCommand", "UnsafeStmt"]),
+          (filter (`T.isInfixOf` contents) ["import Language.Fish.Pretty", "Raw.Fish", "UnsafeExpr", "UnsafeCommand", "UnsafeStmt"]),
       H.testCase "private plan and publication modules remain private library modules" $ do
         contents <- source "monk.cabal"
         let public = fst (T.breakOn "  other-modules:" (fst (T.breakOn "  build-depends:" (snd (T.breakOn "\nlibrary\n" contents)))))
         H.assertEqual
           "private implementation exposed"
           []
-          (filter (`T.isInfixOf` public) ["Language.Bash.Plan", "Language.Fish.DSL.Internal", "Language.Fish.DSL.Lower", "Monk.Output.Publication", "Monk.Source.Product"]),
+          (filter (`T.isInfixOf` public) ["Language.Bash.Plan", "Language.Fish.DSL.Internal", "Monk.Output.Publication", "Monk.Source.Product"]),
       H.testCase "CLI publishes only a planned output product" $ do
         contents <- source "app/Main.hs"
         H.assertBool "CLI bypassed combined planning" ("planCombinedOutputBundle" `T.isInfixOf` contents)

@@ -7,7 +7,7 @@ module Language.Fish.Pretty.Pattern
 where
 
 import Data.List.NonEmpty qualified as NE
-import Language.Fish.AST
+import Language.Fish.DSL.Internal
 import Prettyprinter
 
 prettyCaseItemWith :: (FishStatement -> Doc ann) -> (forall t. FishExpr t -> Doc ann) -> CaseItem -> Doc ann

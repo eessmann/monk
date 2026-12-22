@@ -13,9 +13,7 @@ where
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
-import Language.Fish.AST
-import Language.Fish.DSL.Internal (Script (..))
-import Language.Fish.DSL.Name (identifierText)
+import Language.Fish.DSL.Internal
 import Prettyprinter
 import Prettyprinter.Render.Text (renderStrict)
 

@@ -144,9 +144,8 @@ where
 
 import Language.Fish.DSL.Executable (commandName)
 import Language.Fish.DSL.Internal
-import Language.Fish.DSL.Lower qualified as Lower
 import Language.Fish.DSL.Name (identifier)
-import Language.Fish.Pretty qualified as Pretty
+import Language.Fish.Pretty.Statement (renderFish)
 import Relude hiding (empty, stderr, stdin, stdout)
 
 pattern Str :: Text -> Expr TStr
@@ -412,4 +411,4 @@ script :: [Stmt] -> Script
 script = MkScript
 
 renderScript :: Script -> Text
-renderScript = Pretty.renderFish . Lower.lowerScript
+renderScript (MkScript statements) = renderFish statements

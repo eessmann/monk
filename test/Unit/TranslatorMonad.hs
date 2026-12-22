@@ -6,7 +6,7 @@ module Unit.TranslatorMonad
 where
 
 import Data.List.NonEmpty qualified as NonEmpty
-import Monk.AST (SourcePos (..), SourceRange (..))
+import Language.Fish.DSL (SourcePos (..), SourceRange (..))
 import Monk.Translation
   ( Diagnostic (..),
     DiagnosticCode (..),

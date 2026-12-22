@@ -7,7 +7,7 @@ module TestSupport
   )
 where
 
-import Monk.AST (JobList, command, condition)
+import Language.Fish.DSL (JobList, command, condition)
 import Monk.Translation
 import Test.Tasty.HUnit as H
 

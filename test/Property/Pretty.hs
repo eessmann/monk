@@ -8,7 +8,7 @@ where
 import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
 import Gen
-import Monk.AST
+import Language.Fish.DSL
 import ShellSupport
 import System.Exit (ExitCode (ExitSuccess))
 import Test.QuickCheck.Monadic qualified as QCM

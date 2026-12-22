@@ -145,8 +145,9 @@ Local Darwin tests and unexecuted Linux matrix jobs remain distinct evidence.
 
 `Language.Fish.DSL.Internal` is the canonical recursive output representation;
 public smart constructors and inspection views preserve structural invariants.
-The private renderer consumes that same representation. Compatibility names
-under `Language.Fish.AST.*` do not form a second live IR.
+The private renderer imports that same representation directly; there is no
+second renderer IR or lowering step, and materializer modules never import the
+renderer.
 
 Output planning is separate from filesystem effects. Managed bundles pin child
 and runtime references to one immutable generation. The publisher stages and

@@ -105,8 +105,8 @@ ShellCheck syntax and immutable source input
 literal dependencies through the same semantic analysis. `Monk.Output` plans
 output separately from filesystem writes. Translation results, source graphs
 and output bundles are opaque, with inspection functions. General
-`Language.Fish.DSL` / `Monk.AST` construction remains available without allowing
-arbitrary constructed scripts to become certified translations.
+`Language.Fish.DSL` construction remains available without allowing arbitrary
+constructed scripts to become certified translations.
 
 ```haskell
 import Monk.Translation
