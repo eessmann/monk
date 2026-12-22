@@ -219,6 +219,7 @@ library monk-compiler
                      , Language.Fish.Translator.Boundary
                      , Language.Fish.Translator.Child
                      , Language.Fish.Translator.Context
+                     , Language.Fish.Translator.Descriptors
                      , Language.Fish.Translator.Directory
                      , Language.Fish.Translator.Emission
                      , Language.Fish.Translator.Frame

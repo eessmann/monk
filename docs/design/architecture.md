@@ -236,35 +236,64 @@ operator tree at normalization time.
 `Language.Fish.Translator.Plan` is the existential compilation facade.
 `Monk.Compiler.Artifact` owns complete materialization and its private draft
 constructor, so a caller cannot pair unrelated Fish or requirements with a
-normalized-plan token. `Materialize`, `Words`, `Invocation` and `Context` own the
-statement walker, ordered operands, invocation and scope state respectively.
-`Region` and opaque `Emission` keep operand definitions attached to their
-consumer. `Binding` owns scalar presence, logical export attributes and the
-inherited exported environment of unset locals. Ordinary assignments,
-declarations, arithmetic updates, external dispatch and child snapshots consume
-that ownership. These are runtime state values, not analysis receipts.
-`Frame` owns the runtime frame: the reserved prefix is parsed once into a
-frame, and every compiler-owned runtime name is a closed slot role whose
-identifier follows from it. The frame derives the global slots a plan's
-effects initialise and the slots a child snapshot carries, which cover every
-initialised slot. It also owns the one `--abi` native call form and the
-inverse recogniser that translation statistics use.
-`Statement` is the only construction kit for compiler-owned Fish: commands,
-assignments, variable references, conditions and bodies. It takes identifiers,
-slots and command names, never raw name text. Source binding and command names
-are parsed when they enter materialization, and temporaries extend the frame's
-owned prefix, so later construction cannot meet an invalid name.
-`NativeInvocation` turns a primitive or arithmetic request into a value
-emission. The request's opcode index fixes its native capability, requirement
-reasons and capture transport. An arithmetic evaluation carries the statements
-that follow a failure; the error check and source diagnostic are emitted with
-it. A numeric comparison has no failure path: its operands are proven integers,
-and a failing `$((…))` operand reports its own error before the comparison.
-`Child`, `Session`, `Traps` and `ArithmeticPlan` implement bounded
-operations. Opcode-indexed session and primitive requests retain mandatory
-operands and structural child bodies. All helpers consume structured operands;
-source expression strings are never interpreted. A deterministic registry
-interns equal helper definitions and rejects conflicting definitions of one name.
+normalized-plan token. Under `Language.Fish.Translator`, `Materialize` is the
+statement walker. It owns branches, loops, pipelines, input reads, function and
+source bodies and the closure of a child region, and orders each statement's
+operands, status capture and errexit check. Other concepts have their own
+owners:
+
+- `Words` owns fields, scalars, patterns, array writes, declarations and
+  process substitution, and the session stages that substitution endpoints
+  and pipelines share.
+- `Invocation` owns calls and their temporary bindings.
+- `Descriptors` owns owned and direct redirections, the mapping from a plan's
+  descriptor mode to a session open mode, and descriptor scopes: the root of a
+  function, child or callback body, the boundary of a sourced return, and the
+  scopes that a return or loop jump unwinds.
+- `Child`, `Session`, `Traps`, `Directory` and `ArithmeticPlan` implement
+  bounded operations. Opcode-indexed session and primitive requests retain
+  mandatory operands and structural child bodies.
+- `Binding` owns scalar presence, logical export attributes and the inherited
+  exported environment of unset locals. Assignments, declarations, arithmetic
+  updates, external dispatch and child snapshots consume that ownership. These
+  are runtime state values, not analysis receipts.
+
+`Words`, `Invocation` and `Descriptors` each take one recursion parameter, the
+child materializer that `Materialize` defines. An operand therefore reaches
+statements only as an isolated child, as in the normalizer. A redirected body
+is an argument rather than recursion: `Descriptors` receives its lowering as an
+action, so operand effects stay ahead of the first descriptor operation.
+
+The walkers share these foundations:
+
+- `Context` owns scope state: requirements, helpers, temporaries, diagnostics
+  and the loop stack. `Region` and opaque `Emission` keep operand definitions
+  attached to their consumer.
+- `Frame` owns the runtime frame: the reserved prefix is parsed once into a
+  frame, and every compiler-owned runtime name is a closed slot role whose
+  identifier follows from it. The frame derives the global slots a plan's
+  effects initialise and the slots a child snapshot carries, which cover every
+  initialised slot. It also owns the one `--abi` native call form and the
+  inverse recogniser that translation statistics use.
+- `Statement` is the only construction kit for compiler-owned Fish: commands,
+  assignments, variable references, conditions and bodies. It takes
+  identifiers, slots and command names, never raw name text. Source binding and
+  command names are parsed when they enter materialization, and temporaries
+  extend the frame's owned prefix, so later construction cannot meet an invalid
+  name. An architecture test rejects a second helper or `if` shape elsewhere.
+- `NativeInvocation` turns a primitive or arithmetic request into a value
+  emission. The request's opcode index fixes its native capability, requirement
+  reasons and capture transport. An arithmetic evaluation carries the statements
+  that follow a failure; the error check and source diagnostic are emitted with
+  it. A numeric comparison has no failure path: its operands are proven
+  integers, and a failing `$((…))` operand reports its own error before the
+  comparison.
+- `HelperRegistry` interns equal helper definitions deterministically and
+  rejects conflicting definitions of one name.
+
+All helpers consume structured operands; source expression strings are never
+interpreted. The structural Fish that these modules build has one definition,
+`Language.Fish.DSL.Internal`, without a compatibility facade.
 
 `compileSourceBundle` collects source-wrapper definitions into immutable member
 scripts before admission. Each source occurrence still invokes its owned body

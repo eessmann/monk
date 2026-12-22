@@ -13,6 +13,7 @@ module Language.Fish.Translator.Child
     childRequirements,
     childStatistics,
     childSessionStage,
+    childCleanup,
     ChildCapture (..),
     ChildPipeline (..),
     materializeChild,
@@ -27,6 +28,7 @@ import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Executable (OwnedName, extendOwned, ownedCommand, ownedIdentifier)
 import Language.Fish.DSL.Internal
 import Language.Fish.DSL.Name (numberedIdentifier)
+import Language.Fish.Translator.Boundary (helperNames)
 import Language.Fish.Translator.Frame (ChildFrame, ChildMode (..), Frame, NativeEntry (ThroughHelper), Slot (..), childMode, childRuntime, childSnapshotSlots, childTraps, nativeCall, slot, slotValue)
 import Language.Fish.Translator.Session.Request qualified as Request
 import Language.Fish.Translator.Statement
@@ -189,6 +191,12 @@ materializeChild prefix child execution bindings arrays definitions body = do
 -- Values remain pipe-framed data; they never cross an exec argv limit.
 invocationFrames :: ChildInvocation -> [ExprOrRedirect]
 invocationFrames = map argumentExpression . NE.tail . Request.stageArguments . childSessionStage
+
+-- | Erase the functions that a child's prelude defined in the parent.
+childCleanup :: ChildInvocation -> [FishStatement]
+childCleanup invocation = case helperNames (childPrelude invocation) of
+  [] -> []
+  names -> [builtin "functions" (map literalArg ("--erase" : names))]
 
 materializeCapture :: Identifier -> Maybe SourceRange -> ChildInvocation -> Either Text ChildCapture
 materializeCapture prefix range invocation = do

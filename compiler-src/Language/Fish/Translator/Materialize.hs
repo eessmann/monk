@@ -20,6 +20,7 @@ import Language.Fish.Translator.Binding qualified as Binding
 import Language.Fish.Translator.Boundary
 import Language.Fish.Translator.Child qualified as Child
 import Language.Fish.Translator.Context
+import Language.Fish.Translator.Descriptors qualified as Descriptors
 import Language.Fish.Translator.Directory qualified as Directory
 import Language.Fish.Translator.Emission (Emission, emit, renderEmission)
 import Language.Fish.Translator.Frame
@@ -39,48 +40,13 @@ import Monk.Runtime.Integer qualified as Integer
 import Monk.Translation.Types
 import Prelude hiding (exitFailure, first, force, gets, isPrefixOf, one, second)
 
--- Native session stages consume the same compiled child snapshots as bounded
--- helpers. External-only stages keep their real executable PID.
-sessionStage :: P.ChildRegion -> Materialize scope (Emission (Request.SomeStage, [FishStatement]))
-sessionStage region = P.withScopedBody (P.childBody region) $ \_ statements -> case concatMap flattenStatements statements of
-  [P.Statement _ (P.Invoke (P.External name) wordsValue)] | all pureStageWord wordsValue -> do
-    arguments <- Words.materializeWords wordMaterializer wordsValue
-    needProgram (RequiresCommand name) "Owned external pipeline stage"
-    let origin = maybe "<input>" (srcFile . rangeStart) (P.childRange region)
-        line = maybe "1" (show . srcLine . rangeStart) (P.childRange region)
-        stage fields = Request.SomeStage (Request.ExternalSiteStage (Request.Site (ExprLiteral origin) (ExprLiteral line)) (ExprLiteral name) fields)
-    pure (fmap (\fields -> (stage fields, [])) (Region.fieldsEmission arguments))
-  _ -> do
-    invocation <- childMaterialization Child.IsolatedChild region
-    pure (emit (Child.childSnapshotPrelude invocation) >> pure (Request.SomeStage (Child.childSessionStage invocation), childCleanup invocation))
-
-pureStageWord :: P.Word -> Bool
-pureStageWord (P.OneField value) = pureStageScalar value
-pureStageWord (P.QuotedArguments before after _) = pureStageScalar before && pureStageScalar after
-pureStageWord _ = False
-
-pureStageScalar :: P.Scalar -> Bool
-pureStageScalar = \case
-  P.Literal _ -> True
-  P.Variable _ -> True
-  P.Positional _ -> True
-  P.ArgumentCount -> True
-  P.LastStatus -> True
-  P.LastBackgroundPid -> True
-  P.Concat values -> all pureStageScalar values
-  _ -> False
-
-flattenStatements :: P.Statement scope -> [P.Statement scope]
-flattenStatements (P.Statement _ (P.Sequence body)) = concatMap flattenStatements body
-flattenStatements statement = [statement]
-
 data PipelineMode = RunPipeline | SpawnPipeline
 
 data Leave = LeaveBody | LeaveProcess
 
 lowerSessionPipeline :: Bool -> PipelineMode -> NonEmpty P.ChildRegion -> Materialize scope [FishStatement]
 lowerSessionPipeline suppressed mode regions = do
-  stages <- traverse sessionStage regions
+  stages <- traverse (Words.materializeSessionStage childMaterialization) regions
   pipefail <- runtimeSlot SlotPipefail
   saved <- forM stages $ \stage -> do
     name <- fresh "stage"
@@ -149,9 +115,9 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     modify' (\s -> s {materialDiagnostics = materialDiagnostics s <> [warning]})
     lowerStatements suppressed values
   P.PatternCondition inverted subject patternValue -> do
-    subjectEmission <- Words.materializeScalar wordMaterializer subject
+    subjectEmission <- Words.materializeScalar childMaterialization subject
     saved <- fresh "pattern_subject"
-    patternEmission <- Words.materializePatternParts wordMaterializer patternValue
+    patternEmission <- Words.materializePatternParts childMaterialization patternValue
     match <- matchPattern "Quote-aware conditional byte pattern" patternValue
     capture <- captureStatus
     status <- runtimeSlot SlotStatus
@@ -169,9 +135,9 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     guards <- errexitGuard suppressed
     pure (status : guards)
   P.NumericCondition operator left right -> do
-    leftEmission <- Words.materializeScalar wordMaterializer left
+    leftEmission <- Words.materializeScalar childMaterialization left
     leftName <- fresh "numeric_left"
-    rightEmission <- Words.materializeScalar wordMaterializer right
+    rightEmission <- Words.materializeScalar childMaterialization right
     rightName <- fresh "numeric_right"
     status <- runtimeSlot SlotStatus
     comparison <- invokeArithmetic (CompareIntegers operator leftName rightName) (\result -> [assign [] status result])
@@ -205,31 +171,32 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
           <> [if maskStatus then zero else ifStatements [testEquals (scalarVar marker) "1"] [substitution] [zero]]
           <> guardStatements
       )
-  P.Invoke target wordsValue -> renderEmission <$> Invocation.materializeInvokeWords invocationMaterializer suppressed target wordsValue
-  P.PrefixedInvoke assignments target wordsValue -> renderEmission <$> Invocation.materializePrefixedInvoke invocationMaterializer suppressed assignments target wordsValue
-  P.Redirected redirects statement -> do
-    supervised <- gets materialSession
-    if supervised then lowerOwnedRedirects suppressed redirects statement else lowerDirectRedirects suppressed redirects statement
+  P.Invoke target wordsValue -> renderEmission <$> Invocation.materializeInvokeWords childMaterialization suppressed target wordsValue
+  P.PrefixedInvoke assignments target wordsValue -> renderEmission <$> Invocation.materializePrefixedInvoke childMaterialization suppressed assignments target wordsValue
+  P.Redirected redirects statement -> Descriptors.lowerRedirected childMaterialization suppressed redirects statement $ case statement of
+    P.Statement _ (P.Invoke target wordsValue) -> Invocation.materializeInvokeWords childMaterialization suppressed target wordsValue
+    P.Statement _ (P.PrefixedInvoke assignments target wordsValue) -> Invocation.materializePrefixedInvoke childMaterialization suppressed assignments target wordsValue
+    _ -> pure <$> lowerStatement suppressed statement
   P.Read options target -> lowerRead suppressed options target
   P.PrefixedRead assignments options target -> do
     bindings <- fmap concat $ forM assignments $ \(_, name, scalar) -> do
-      valueEmission <- Words.materializeScalar wordMaterializer scalar
+      valueEmission <- Words.materializeScalar childMaterialization scalar
       actual <- bindingName name
       pure (renderEmission (fmap (\value -> [assign [SetLocal, SetUnexport, SetUnpath] actual value]) valueEmission))
     body <- lowerRead suppressed options target
     pure [Stmt (Begin (bodyNE (bindings <> body)) [])]
-  P.DeclarationCommand declarations -> Words.materializeDeclarations wordMaterializer declarations
+  P.DeclarationCommand declarations -> Words.materializeDeclarations childMaterialization declarations
   P.Assign storage name scalar -> do
-    valueEmission <- Words.materializeScalar wordMaterializer scalar
+    valueEmission <- Words.materializeScalar childMaterialization scalar
     target <- bindingName name
     status <- setSourceStatus (ExprLiteral "0")
     grouped <- gets materialAssignment
     frame <- gets materialFrame
     pure (renderEmission (fmap (\value -> Binding.writeBinding (Binding.bindingRuntime frame target) storage value <> [status | not grouped]) valueEmission))
-  P.AssignArray storage name values -> Words.materializeArrayWrite wordMaterializer storage name values False
-  P.AppendArray storage name values -> Words.materializeArrayWrite wordMaterializer storage name values True
+  P.AssignArray storage name values -> Words.materializeArrayWrite childMaterialization storage name values False
+  P.AppendArray storage name values -> Words.materializeArrayWrite childMaterialization storage name values True
   P.AssignArrayElement storage name index scalar -> do
-    valueEmission <- Words.materializeScalar wordMaterializer scalar
+    valueEmission <- Words.materializeScalar childMaterialization scalar
     target <- bindingName name
     status <- setSourceStatus (ExprLiteral "0")
     grouped <- gets materialAssignment
@@ -242,7 +209,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
   P.SetArguments target wordsValue -> do
     root <- gets materialRoot
     Control.consumeSetArguments root target `seq` pure ()
-    argumentEmission <- Region.fieldsEmission <$> Words.materializeWords wordMaterializer wordsValue
+    argumentEmission <- Region.fieldsEmission <$> Words.materializeWords childMaterialization wordsValue
     status <- setSourceStatus (ExprLiteral "0")
     pure (renderEmission (fmap (\arguments -> [builtin "set" (arg (ExprLiteral "argv") : map argumentExpression arguments), status]) argumentEmission))
   P.DirectoryOperation operation -> do
@@ -295,12 +262,8 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       predicateEmission <- lowerHeader failed predicate
       incrementEmission <- lowerHeader failed increment
       let incrementBody = renderEmission (fmap (const []) incrementEmission)
-      previous <- gets materialLoops
-      loopDepth <- gets materialDescriptorDepth
       let incrementActions = incrementBody <> [ifStatements [testEquals (scalarVar failed) "1"] [Stmt Break] []]
-      modify' (\material -> material {materialLoops = LoopFrame target result incrementActions loopDepth : previous})
-      bodyValue <- lowerStatements suppressed body
-      modify' (\material -> material {materialLoops = previous})
+      bodyValue <- Descriptors.withLoop target result incrementActions (lowerStatements suppressed body)
       status <- runtimeSlot SlotStatus
       finalStatus <- setSourceStatus (scalarVar result)
       failedStatus <- setSourceStatus (ExprLiteral "1")
@@ -310,12 +273,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       pure ([assign [SetLocal] failed (ExprLiteral "0"), assign [SetLocal] result (ExprLiteral "0")] <> initialBody <> [ifStatements [testEquals (scalarVar failed) "0"] [loop] [], ifStatements [testEquals (scalarVar failed) "1"] [failedStatus] [finalStatus]] <> guards)
   P.WhileLoop inverted loopBody -> P.withWhileBody loopBody $ \root target predicate body -> withControlScope root $ do
     result <- fresh "loop_status"
-    previous <- gets materialLoops
-    loopDepth <- gets materialDescriptorDepth
-    modify' (\material -> material {materialLoops = LoopFrame target result [] loopDepth : previous})
-    predicateBody <- lowerStatements True predicate
-    bodyValue <- lowerStatements suppressed body
-    modify' (\material -> material {materialLoops = previous})
+    (predicateBody, bodyValue) <- Descriptors.withLoop target result [] ((,) <$> lowerStatements True predicate <*> lowerStatements suppressed body)
     status <- runtimeSlot SlotStatus
     let check = if inverted then Stmt (Not (Command "test" [arg (scalarVar status), arg (ExprLiteral "="), arg (ExprLiteral "0")])) else testEquals (scalarVar status) "0"
     resultStatus <- setSourceStatus (scalarVar result)
@@ -323,14 +281,10 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
   P.ForLoop storage name wordsValue loopBody -> do
     target <- bindingName name
     frame <- gets materialFrame
-    argumentEmission <- Region.fieldsEmission <$> Words.materializeWords wordMaterializer wordsValue
+    argumentEmission <- Region.fieldsEmission <$> Words.materializeWords childMaterialization wordsValue
     P.withForBody loopBody $ \root loopTarget body -> withControlScope root $ do
       result <- fresh "loop_status"
-      previous <- gets materialLoops
-      loopDepth <- gets materialDescriptorDepth
-      modify' (\material -> material {materialLoops = LoopFrame loopTarget result [] loopDepth : previous})
-      bodyValue <- lowerStatements suppressed body
-      modify' (\material -> material {materialLoops = previous})
+      bodyValue <- Descriptors.withLoop loopTarget result [] (lowerStatements suppressed body)
       values <- fresh "for_values"
       iteration <- fresh "iteration"
       status <- runtimeSlot SlotStatus
@@ -349,7 +303,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
   P.Case scalar arms -> lowerCase suppressed scalar arms
   P.DefineFunction name body -> do
     needProgram (RequiresFishFeature FunctionScopeSharing) "Bash dynamic function scope"
-    bodyValue <- P.withScopedBody body $ \root statements -> withDescriptorRoot root (lowerStatements False statements)
+    bodyValue <- P.withScopedBody body $ \root statements -> Descriptors.withDescriptorRoot root (lowerStatements False statements)
     status <- runtimeSlot SlotStatus
     zero <- setSourceStatus (ExprLiteral "0")
     cfg <- gets materialConfig
@@ -378,17 +332,12 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     needProgram (RequiresFishFeature FunctionScopeSharing) "Owned source return and caller scope"
     entry <- freshOwned "source"
     let wrapper = ownedIdentifier entry
-    previousReturn <- gets materialReturnDepth
-    deferred <- gets materialDeferCompletion
-    currentDepth <- gets materialDescriptorDepth
-    modify' (\material -> material {materialReturnDepth = currentDepth, materialDeferCompletion = False})
-    bodyValue <- P.withScopedBody body $ \root statements -> withControlScope root (lowerStatements suppressed statements)
-    modify' (\material -> material {materialReturnDepth = previousReturn, materialDeferCompletion = deferred})
+    bodyValue <- P.withScopedBody body $ \root statements -> Descriptors.withReturnBoundary (withControlScope root (lowerStatements suppressed statements))
     status <- runtimeSlot SlotStatus
     argumentEmission <-
       if null (P.sourceRequestArguments request)
         then pure (pure [SomeArgument (ListArgument (ExprVariable (VarAll "argv")))])
-        else Region.fieldsEmission <$> Words.materializeWords wordMaterializer (P.sourceRequestArguments request)
+        else Region.fieldsEmission <$> Words.materializeWords childMaterialization (P.sourceRequestArguments request)
     effective <- fresh "source_arguments"
     let mayInherit = not (null (P.sourceRequestArguments request)) && not (any P.guaranteesField (P.sourceRequestArguments request))
         invocation fields =
@@ -413,7 +362,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     invocation <- childMaterialization Child.IsolatedChild region
     status <- captureStatus
     guardStatements <- errexitGuard suppressed
-    pure (Child.childPrelude invocation <> [Child.childCommand invocation, status] <> childCleanup invocation <> guardStatements)
+    pure (Child.childPrelude invocation <> [Child.childCommand invocation, status] <> Child.childCleanup invocation <> guardStatements)
   P.Pipeline regions -> do
     supervised <- gets materialSession
     if supervised
@@ -426,21 +375,21 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
         traverse_ mergeRequirement (Child.pipelineRequirements result)
         status <- setSourceStatus (Child.pipelineStatus result)
         guardStatements <- errexitGuard suppressed
-        pure (Child.pipelineStatements result <> [status] <> concatMap childCleanup invocations <> guardStatements)
+        pure (Child.pipelineStatements result <> [status] <> concatMap Child.childCleanup invocations <> guardStatements)
   P.SupervisedPipeline regions -> lowerSessionPipeline suppressed RunPipeline regions
   P.Background region -> P.withScopedBody (P.childBody region) $ \_ statements ->
-    case concatMap flattenStatements statements of
+    case concatMap Words.flattenStatements statements of
       [P.Statement _ (P.Pipeline regions)] -> lowerSessionPipeline True SpawnPipeline regions
       [P.Statement _ (P.SupervisedPipeline regions)] -> lowerSessionPipeline True SpawnPipeline regions
       _ -> do
-        stage <- sessionStage region
+        stage <- Words.materializeSessionStage childMaterialization region
         emitter <- projectedSessionRequest
         captured <- captureStatus
         pure $ renderEmission $ do
           (Request.SomeStage body, cleanup) <- stage
           pure ([emitSessionRequest emitter (Request.Spawn (Request.singleBody body)), captured] <> cleanup)
   P.Wait wordsValue -> do
-    arguments <- Region.fieldsEmission <$> Words.materializeWords wordMaterializer wordsValue
+    arguments <- Region.fieldsEmission <$> Words.materializeWords childMaterialization wordsValue
     frame <- gets materialFrame
     (origin, line) <- diagnosticOrigin
     captured <- captureStatus
@@ -455,7 +404,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
         name <- fresh "trap_body"
         previousCallback <- gets materialCallback
         modify' (\material -> material {materialCallback = True})
-        body <- P.withScopedBody statements $ \root bodyStatements -> withDescriptorRoot root (lowerStatements False bodyStatements)
+        body <- P.withScopedBody statements $ \root bodyStatements -> Descriptors.withDescriptorRoot root (lowerStatements False bodyStatements)
         modify' (\material -> material {materialCallback = previousCallback})
         status <- runtimeSlot SlotStatus
         let definition = Stmt (Function (MkFishFunction (identifierText name) [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE (body <> [Stmt (ReturnScalar (scalarVar status))]))))
@@ -482,51 +431,12 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       let branch = if onSuccess then ifStatements [testEquals (scalarVar status) "0"] second [] else ifStatements [testEquals (scalarVar status) "0"] [] second
       pure (first <> [branch])
     lowerExit leave value = do
-      resultEmission <- maybe (pure . scalarVar <$> runtimeSlot SlotStatus) (Words.materializeScalar wordMaterializer) value
-      remaining <- gets materialReturnDepth
-      unwind <- case leave of LeaveBody -> unwindDescriptors remaining; LeaveProcess -> pure []
+      resultEmission <- maybe (pure . scalarVar <$> runtimeSlot SlotStatus) (Words.materializeScalar childMaterialization) value
+      unwind <- case leave of LeaveBody -> Descriptors.unwindToReturn; LeaveProcess -> pure []
       traps <- gets materialTraps
       frame <- gets materialFrame
       origin <- diagnosticOriginExpression
       pure (renderEmission (fmap (\result -> unwind <> [case leave of LeaveBody -> Stmt (ReturnScalar result); LeaveProcess -> if traps then Traps.exitWithStatusAt frame origin result else builtin "exit" [arg result]]) resultEmission))
-
-lowerOwnedRedirects :: Bool -> [P.Redirection] -> P.Statement scope -> Materialize scope [FishStatement]
-lowerOwnedRedirects suppressed redirects statement = do
-  frame <- gets materialFrame
-  depth <- gets materialDescriptorDepth
-  failed <- fresh "redirect_status"
-  operations <- traverse lowerOwnedRedirect redirects
-  previousDefer <- gets materialDeferCompletion
-  let simple = case statement of P.Statement _ (P.Sequence _) -> False; P.Statement _ (P.Conditional {}) -> False; P.Statement _ (P.WhileLoop {}) -> False; P.Statement _ (P.ForLoop {}) -> False; P.Statement _ (P.ArithmeticFor {}) -> False; P.Statement _ (P.Case {}) -> False; P.Statement _ (P.And {}) -> False; P.Statement _ (P.Or {}) -> False; _ -> True
-  modify' (\material -> material {materialDescriptorDepth = depth + 1, materialDeferCompletion = previousDefer || simple})
-  invocation <- case statement of
-    P.Statement _ (P.Invoke target wordsValue) -> Invocation.materializeInvokeWords invocationMaterializer suppressed target wordsValue
-    P.Statement _ (P.PrefixedInvoke assignments target wordsValue) -> Invocation.materializePrefixedInvoke invocationMaterializer suppressed assignments target wordsValue
-    _ -> pure <$> lowerStatement suppressed statement
-  modify' (\material -> material {materialDescriptorDepth = depth, materialDeferCompletion = previousDefer})
-  failureStatus <- setSourceStatus (scalarVar failed)
-  guards <- errexitGuard suppressed
-  let apply statements = ifStatements [testEquals (scalarVar failed) "0"] (statements <> [assign [] failed (scalarVar "status")]) []
-  pure (renderEmission (fmap (\body -> [Session.request frame Request.FdPush, assign [SetLocal] failed (scalarVar "status")] <> map apply operations <> [ifStatements [testEquals (scalarVar failed) "0"] (body <> [Session.request frame Request.FdPop] <> [guardStatement | simple, guardStatement <- guards]) ([failureStatus, Session.request frame Request.FdPop] <> guards)]) invocation))
-
-lowerOwnedRedirect :: P.Redirection -> Materialize scope [FishStatement]
-lowerOwnedRedirect redirect = do
-  frame <- gets materialFrame
-  site <- diagnosticSite
-  let open fd mode path = do
-        value <- Words.materializeScalar wordMaterializer path
-        pure (renderEmission (fmap (\expression -> [Session.request frame (Request.FdOpen site (fromIntegral fd) mode expression)]) value))
-  case redirect of
-    P.OpenDescriptor fd _ endpoint@P.ProcessSubstitution {} -> do
-      value <- Words.materializeScalar wordMaterializer endpoint
-      pure (renderEmission (fmap (const [Session.request frame (Request.FdEndpoint site (fromIntegral fd) (Session.endpointLease frame))]) value))
-    P.OpenDescriptor fd mode path -> open fd (case mode of P.ReadFile -> Request.ReadFile; P.WriteFile -> Request.WriteFile; P.AppendFile -> Request.AppendFile; P.ReadWriteFile -> Request.ReadWriteFile) path
-    P.NullDescriptor fd input -> open fd (if input then Request.ReadFile else Request.WriteFile) (P.Literal "/dev/null")
-    P.DuplicateDescriptor target source _ -> pure [Session.request frame (Request.FdDup site (fromIntegral target) (fromIntegral source))]
-    P.CloseDescriptor fd _ -> pure [Session.request frame (Request.FdClose (fromIntegral fd))]
-    P.InputDescriptor fd scalar newline -> do
-      value <- Words.materializeScalar wordMaterializer scalar
-      pure (renderEmission (fmap (\expression -> [Session.request frame (Request.FdData (fromIntegral fd) (if newline then ExprStringConcat expression (ExprLiteral "\n") else expression))]) value))
 
 lowerRead :: Bool -> P.ReadOptions -> P.ReadTarget -> Materialize scope [FishStatement]
 lowerRead suppressed options target = do
@@ -552,17 +462,6 @@ lowerRead suppressed options target = do
       pure (arrayWrite storage actual (identifierText actual) [arg (Request.replyExpression request frame)])
   pure ([Session.request frame request, captured, ifStatements [testEquals (value 0) "1"] assignments []] <> guards)
 
-lowerDirectRedirects :: Bool -> [P.Redirection] -> P.Statement scope -> Materialize scope [FishStatement]
-lowerDirectRedirects suppressed redirects statement = do
-  needProgram (RequiresPlatformCapability PosixOwnedDescriptors) "Standard descriptor and stable null device operations"
-  invocation <- case statement of
-    P.Statement _ (P.Invoke target wordsValue) -> Invocation.materializeInvokeWords invocationMaterializer suppressed target wordsValue
-    P.Statement _ (P.PrefixedInvoke assignments target wordsValue) -> Invocation.materializePrefixedInvoke invocationMaterializer suppressed assignments target wordsValue
-    P.Statement _ P.DeclarationCommand {} -> lift (Left (planDiagnostic "redirect-declaration" "Redirected declarations require their own expansion and local-slot scope" :| []))
-    _ -> pure <$> lowerStatement suppressed statement
-  lowered <- either (\message -> lift (Left (planDiagnostic "redirect-materialization" message :| []))) pure (traverse lowerRedirect redirects)
-  pure (renderEmission (fmap (\body -> [Stmt (Begin (bodyNE body) lowered)]) invocation))
-
 lowerHeader :: Identifier -> P.Statement scope -> Materialize scope (Emission (FishExpr TStr))
 lowerHeader failed (P.Statement _ (P.ArithmeticCommand site expression bindings)) =
   invokeArithmetic (Evaluate ArithmeticInCommand site expression bindings [assign [] failed (ExprLiteral "1")]) (const [])
@@ -575,18 +474,8 @@ lowerLoopJump target actions jump = do
   found <- gets (find (\candidate -> Control.consumeLoop root (loopTarget candidate) == key) . materialLoops)
   frame <- maybe (lift (Left (planDiagnostic "loop-control" "Loop control has no owned materialization target" :| []))) pure found
   zero <- setSourceStatus (ExprLiteral "0")
-  unwind <- unwindDescriptors (loopDescriptorDepth frame)
+  unwind <- Descriptors.unwindToLoop frame
   pure (unwind <> actions <> [zero, assign [] (loopResult frame) (ExprLiteral "0"), jump])
-
-lowerRedirect :: P.Redirection -> Either Text Redirect
-lowerRedirect = \case
-  P.DuplicateDescriptor source target input -> pure (DuplicateRedirect (fromIntegral source) (mode input) (fromIntegral target))
-  P.CloseDescriptor source input -> pure (CloseRedirect (fromIntegral source) (mode input))
-  P.NullDescriptor source input -> pure (FileRedirect (fromIntegral source) (if input then InputFile else OverwriteFile) (ExprLiteral "/dev/null"))
-  P.OpenDescriptor {} -> Left "File opens require an owned descriptor session"
-  P.InputDescriptor {} -> Left "Input data requires an owned descriptor session"
-  where
-    mode input = if input then ReadFrom else WriteTo
 
 -- Dependencies are allocated Command identities in the structural DSL, never
 -- words searched inside rendered helper or child source text.
@@ -603,11 +492,6 @@ helperClosure available roots =
       names = close mempty (commandReferences roots)
    in [definition | definition <- available, any (`S.member` names) (helperNames [definition])]
 
-childCleanup :: Child.ChildInvocation -> [FishStatement]
-childCleanup invocation = case helperNames (Child.childPrelude invocation) of
-  [] -> []
-  names -> [builtin "functions" (map (arg . ExprLiteral) ("--erase" : names))]
-
 childMaterialization :: Child.ChildMode -> P.ChildRegion -> Materialize scope Child.ChildInvocation
 childMaterialization mode region = do
   needNative NativeChildRun "Owned child launch"
@@ -619,7 +503,7 @@ childMaterialization mode region = do
   previousHelpers <- gets materialHelpers
   definitions <- fmap concat $ forM (M.toAscList (P.childFunctions region)) $ \(name, body) ->
     lowerStatement False (P.Statement (P.childRange region) (P.DefineFunction name body))
-  bodyValue <- P.withScopedBody (P.childBody region) $ \root statements -> withDescriptorRoot root (lowerStatements suppressed statements)
+  bodyValue <- P.withScopedBody (P.childBody region) $ \root statements -> Descriptors.withDescriptorRoot root (lowerStatements suppressed statements)
   let body = [assign [SetGlobal] (slot frame SlotSourceOrigin) (ExprLiteral (maybe "<input>" (srcFile . rangeStart) (P.childRange region))) | traps] <> bodyValue
   helpers <- gets materialHelpers
   modify' (\s -> s {materialHelpers = previousHelpers})
@@ -641,13 +525,13 @@ childMaterialization mode region = do
 
 lowerCase :: Bool -> P.Scalar -> [P.CaseArm scope] -> Materialize scope [FishStatement]
 lowerCase suppressed scalar arms = do
-  valueEmission <- Words.materializeScalar wordMaterializer scalar
+  valueEmission <- Words.materializeScalar childMaterialization scalar
   input <- fresh "case_value"
   mode <- fresh "case_mode"
   result <- fresh "case_status"
   status <- runtimeSlot SlotStatus
   armBodies <- forM arms $ \(P.CaseArm patterns body ending) -> do
-    matches <- Words.materializePatterns wordMaterializer input patterns
+    matches <- Words.materializePatterns childMaterialization input patterns
     bodyValue <- lowerStatements suppressed body
     let afterMode = case ending of P.StopCase -> "2"; P.FallThrough -> "1"; P.Retest -> "0"
         execute = bodyValue <> [assign [] result (if null bodyValue then ExprLiteral "0" else scalarVar status), assign [] mode (ExprLiteral afterMode)]
@@ -655,11 +539,3 @@ lowerCase suppressed scalar arms = do
     pure (ifStatements [testEquals (scalarVar mode) "2"] [] [attempt])
   resultStatus <- setSourceStatus (scalarVar result)
   pure (renderEmission (fmap (\value -> [assign [SetLocal] input value, assign [SetLocal] mode (ExprLiteral "0"), assign [SetLocal] result (ExprLiteral "0")] <> armBodies <> [resultStatus]) valueEmission))
-
--- The recursive knot contains only child/session statement construction;
--- operand sequencing and invocation ownership stay in their dedicated modules.
-wordMaterializer :: Words.WordMaterializer scope
-wordMaterializer = Words.wordMaterializer (Words.Recursion childMaterialization sessionStage projectedSessionRequest childCleanup)
-
-invocationMaterializer :: Invocation.InvocationMaterializer scope
-invocationMaterializer = Invocation.invocationMaterializer wordMaterializer

@@ -28,9 +28,7 @@ module Language.Fish.Translator.Context
     setSourceStatus,
     captureStatus,
     errexitGuard,
-    withDescriptorRoot,
     withControlScope,
-    unwindDescriptors,
     arrayWrite,
     externalHelper,
     SessionEmitter (..),
@@ -242,22 +240,6 @@ withControlScope root action = do
   (result, final) <- lift (runStateT action inner)
   put final {materialRoot = materialRoot previous, materialLoops = materialLoops previous}
   pure result
-
-withDescriptorRoot :: Control.Root inner -> Materialize inner value -> Materialize outer value
-withDescriptorRoot root action = withControlScope root $ do
-  depth <- gets materialDescriptorDepth
-  returnDepth <- gets materialReturnDepth
-  deferred <- gets materialDeferCompletion
-  modify' (\material -> material {materialDescriptorDepth = 0, materialReturnDepth = 0, materialDeferCompletion = False})
-  result <- action
-  modify' (\material -> material {materialDescriptorDepth = depth, materialReturnDepth = returnDepth, materialDeferCompletion = deferred})
-  pure result
-
-unwindDescriptors :: Int -> Materialize scope [FishStatement]
-unwindDescriptors remaining = do
-  depth <- gets materialDescriptorDepth
-  frame <- gets materialFrame
-  pure (replicate (max 0 (depth - remaining)) (Session.request frame Request.FdPop))
 
 externalHelper :: Text -> Materialize scope CommandName
 externalHelper executable = do

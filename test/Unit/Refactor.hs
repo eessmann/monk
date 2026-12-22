@@ -1,5 +1,6 @@
 module Unit.Refactor (unitRefactorTests) where
 
+import Data.Char (isAlphaNum)
 import Data.Text qualified as T
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.FilePath (takeExtension, (</>))
@@ -28,7 +29,8 @@ unitRefactorTests =
         H.assertBool "missing construction kit" (constructionKit `elem` files)
         forM_ (filter (/= constructionKit) files) $ \path -> do
           contents <- source path
-          H.assertEqual ("local construction helper: " <> path) [] (filter (`elem` constructionHelpers) (topLevelBindings contents)),
+          H.assertEqual ("local construction helper: " <> path) [] (filter (`elem` constructionHelpers) (topLevelBindings contents))
+          H.assertEqual ("hand-built if statement: " <> path) [] (handBuiltIfs contents),
       H.testCase "renderer consumes the canonical structural DSL directly" $ do
         files <- collectHsFiles "compiler-src/Language/Fish/Pretty"
         H.assertBool "missing renderer modules" (not (null files))
@@ -85,6 +87,15 @@ topLevelBindings contents = concatMap names (T.lines contents)
       | T.null line || T.isPrefixOf " " line = []
       | (declared, signature) <- T.breakOn " ::" line, not (T.null signature) = map T.strip (T.splitOn "," declared)
       | otherwise = take 1 (T.words line)
+
+-- | Code lines that build the Fish @if@ constructor. A case alternative that
+-- only matches it, as the statistics fold does, is not a construction.
+handBuiltIfs :: Text -> [Text]
+handBuiltIfs contents = [line | line <- map T.strip (T.lines contents), not ("--" `T.isPrefixOf` line), "If" `elem` constructors line, not (matches line)]
+  where
+    constructors = T.split (not . isNameCharacter)
+    isNameCharacter character = isAlphaNum character || character `elem` ['_', '\'', '.']
+    matches line = "If " `T.isPrefixOf` line && " -> " `T.isInfixOf` line
 
 source :: FilePath -> IO Text
 source path = decodeUtf8 <$> readFileBS path
