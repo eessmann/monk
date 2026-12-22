@@ -20,8 +20,6 @@ extra-doc-files:     README.md
                      CHANGELOG.md
                      docs/*.md
                      docs/design/*.md
-                     docs/evidence/*.json
-                     docs/superpowers/plans/*.md
 extra-source-files:  cabal.project
                      Cargo.toml
                      Cargo.lock
@@ -56,7 +54,6 @@ extra-source-files:  cabal.project
                      test/evidence/*.json
                      test/evidence/*.md
                      test/evidence/frozen95/*.bash
-                     scripts/*.hs
                      scripts/*.sh
                      scripts/*.txt
                      .github/workflows/ci.yml
