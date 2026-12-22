@@ -16,8 +16,8 @@ env:
   LC_ALL: C
   LANG: C
   NIX_CONFIG: |
-    extra-substituters = https://cache.iog.io
-    extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ=
+    extra-substituters = https://cache.iog.io https://cache.zw3rk.com
+    extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk=
 
 jobs:
   quality:
@@ -29,8 +29,8 @@ jobs:
     - uses: cachix/install-nix-action@v31
       with:
         extra_nix_config: |
-          extra-substituters = https://cache.iog.io
-          extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ=
+          extra-substituters = https://cache.iog.io https://cache.zw3rk.com
+          extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk=
     - name: Install locked standalone devenv
       run: |
         devenv_nixpkgs_rev=$(nix eval --impure --raw --expr 'let lock = builtins.fromJSON (builtins.readFile ./devenv.lock); in (builtins.getAttr (lock.nodes.root.inputs."nixpkgs-tools") lock.nodes).locked.rev')
@@ -57,8 +57,8 @@ jobs:
     - uses: cachix/install-nix-action@v31
       with:
         extra_nix_config: |
-          extra-substituters = https://cache.iog.io
-          extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ=
+          extra-substituters = https://cache.iog.io https://cache.zw3rk.com
+          extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk=
     - name: Install locked standalone devenv
       run: |
         devenv_nixpkgs_rev=$(nix eval --impure --raw --expr 'let lock = builtins.fromJSON (builtins.readFile ./devenv.lock); in (builtins.getAttr (lock.nodes.root.inputs."nixpkgs-tools") lock.nodes).locked.rev')
@@ -132,8 +132,8 @@ jobs:
     - uses: cachix/install-nix-action@v31
       with:
         extra_nix_config: |
-          extra-substituters = https://cache.iog.io
-          extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ=
+          extra-substituters = https://cache.iog.io https://cache.zw3rk.com
+          extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk=
     - name: Install locked standalone devenv
       run: |
         devenv_nixpkgs_rev=$(nix eval --impure --raw --expr 'let lock = builtins.fromJSON (builtins.readFile ./devenv.lock); in (builtins.getAttr (lock.nodes.root.inputs."nixpkgs-tools") lock.nodes).locked.rev')

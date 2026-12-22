@@ -5,10 +5,12 @@ Use standalone devenv 2.3.1 or newer. `devenv.yaml` declares
 and `github:oxalica/rust-overlay`.
 Exact revisions belong in `devenv.lock`, including the independently locked tool
 and reference package sets. `nixpkgs-haskell` follows
-haskell.nix's own `nixpkgs-unstable`, the revision its binary cache is built
-from. Do not point haskell.nix at the root `nixpkgs`: GHC then misses the cache
-and compiles from source. The cache only holds the newest release of each GHC
-series.
+haskell.nix's own `nixpkgs-unstable`, the revision its binary caches are built
+from. Do not point haskell.nix at the root `nixpkgs`: GHC then misses the caches
+and compiles from source. They only hold the newest release of each GHC series.
+For the locked revision, `cache.zw3rk.com` has both compilers for x86_64 Linux.
+Neither cache has them for aarch64 Darwin or aarch64 Linux, so a fresh machine of
+either kind compiles GHC from source.
 `cabal.project` supplies the shared Hackage index-state and development flags.
 The default compiler is GHC 9.14.1; compatibility uses GHC 9.12.4.
 The explicit haskell.nix imports for development and the release verifier inherit
@@ -20,17 +22,19 @@ nightly with rustfmt, Clippy, Miri, and standard libraries for both Linux musl
 targets and aarch64 Darwin. `languages.rust.toolchainFile` selects it through
 devenv's locked rust-overlay. Cargo dependencies are fixed in `Cargo.lock`.
 
-Configure the upstream IOG binary cache before the first shell evaluation.
+Configure both haskell.nix binary caches before the first shell evaluation.
+`cache.iog.io` only holds the compilers IOG's own projects use; `cache.zw3rk.com`
+holds the ones haskell.nix tests.
 For a single command, without changing machine configuration:
 
 ```sh
-devenv --nix-option extra-substituters https://cache.iog.io \
-  --nix-option extra-trusted-public-keys hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= \
+devenv --nix-option extra-substituters 'https://cache.iog.io https://cache.zw3rk.com' \
+  --nix-option extra-trusted-public-keys 'hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk=' \
   shell
 ```
 
 The same two cache options apply to every command below unless the machine
-already trusts that cache. First evaluation resolves the Cabal project; it may
+already trusts those caches. First evaluation resolves the Cabal project; it may
 need cached haskell.nix planning tools as well as the compiler. Inspect a dry run
 before accepting a compiler source build.
 
@@ -67,7 +71,7 @@ Update `rust-overlay` separately when changing the Rust toolchain; verify the
 new manifest has every configured component and target before changing the
 toolchain file. `bash scripts/generate-abi-metadata.sh --check` verifies that
 the Haskell and Rust ABI constants match `protocol/abi2.tsv`.
-Check IOG cache availability after updating `haskell-nix` or changing compiler
+Check that `cache.zw3rk.com` has the compilers after updating `haskell-nix` or changing compiler
 versions.
 CI reads its standalone devenv bootstrap revision from the `nixpkgs-tools` lock
 node so the workflow does not duplicate a commit pin.
