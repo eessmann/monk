@@ -13,7 +13,7 @@ Monk is a Haskell translator from Bash to Fish.
 - `protocol/abi2.tsv`: shared ABI metadata, generated into Haskell and Rust by `scripts/generate-abi-metadata.sh`.
 - `test/`: unit, property, golden, integration, and real-world suites; `test/fixtures/` stores inputs and expectations; `test-support/` owns shared fixture metadata and execution observations.
 - `benchmark/`: Criterion benchmarks; `tooling/src/`: verification, packaging, evidence, and Bakeoff domains.
-- `docs/design/`: architecture, semantic audit, roadmap, and public API migration guidance.
+- `docs/design/`: architecture, semantic audit, execution profile, runtime specification, and roadmap; `docs/testing.md`: suites and fixture format; `docs/migration-guide.md`: public API and CLI changes.
 
 ## Build, Test, and Development Commands
 
@@ -42,7 +42,7 @@ For semantic changes, add regression coverage that compares Bash and generated F
 
 ## Commit & Pull Request Guidelines
 
-Follow the history's short, imperative subjects, such as `Correct translator roadmap evidence`. Keep commits focused. PR descriptions should explain the problem, behavior change, relevant issues, validation commands/results, and remaining limitations. Update semantic claims in `docs/design/translator-audit.md` and acceptance evidence in `docs/design/translator-todo.md` when affected.
+Follow the history's short, imperative subjects, such as `Correct translator roadmap evidence`. Keep commits focused. PR descriptions should explain the problem, behavior change, relevant issues, validation commands/results, and remaining limitations. Update semantic claims in `docs/design/translator-audit.md` and known defects or verification gaps in `docs/design/translator-todo.md` when affected. Keep plans, progress notes and raw evidence out of the repository.
 
 ## Architecture Boundaries
 

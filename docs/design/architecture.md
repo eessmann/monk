@@ -1,6 +1,6 @@
 # Translator architecture
 
-The approved redesign has one authoritative semantic pipeline:
+Monk has one authoritative semantic pipeline:
 
 ```text
 ShellCheck syntax + owned source text
@@ -10,10 +10,8 @@ ShellCheck syntax + owned source text
   -> rendering and publication
 ```
 
-The public translation facade now enters the private planned translator. There
-is no fallback to the legacy translator after rejection. The superseded
-translator, hoisting, renaming, inlining and semantic walkers have been removed;
-prototype branches preserve their history.
+The public translation facade enters this private pipeline. A rejected program
+has no fallback translator.
 
 ## Semantic ownership
 
@@ -91,8 +89,6 @@ Direct printf/echo output has one shared framed native writer boundary to
 preserve initially closed stdout, errno diagnostics and actual SIGPIPE. Scalar
 operands and control remain native Fish; one helper-local result slot owns
 writer status. Silent scalar/control bodies can still require no primitive helper.
-The originally planned helper-free greeting conflicts with these demonstrated
-I/O semantics; exactness takes precedence without narrowing the input contract.
 
 The canonical standalone entry is `monk-runtime --abi 2 launch FILE [ARGS...]`.
 It records descriptor presence before Fish startup and restores closed streams
@@ -170,9 +166,8 @@ and runtime calls, and rendered Fish bytes, including embedded child bodies.
 Result, source graph and generated-file accessors expose these values. They
 describe emitted code; measured process launches are independent evidence.
 
-The current implementation and evidence status is tracked in
-[the roadmap](translator-todo.md); the architecture is not a release-completion
-claim.
+Known defects and unverified platforms are tracked in
+[the roadmap](translator-todo.md).
 
 ## Package dependencies and host ownership
 
@@ -190,8 +185,9 @@ stdin, stdout, stderr, cancellation, and descendant cleanup together. Observatio
 retain raw bytes; decoding is an explicit operation for text consumers. A threaded
 RTS uses an asynchronous process waiter. A nonthreaded RTS polls process status so
 blocked waits cannot prevent stream workers or deadline handling from running.
-The chosen dependency exception and public API changes are described in the
-[typed architecture migration guide](typed-architecture-migration.md).
+The runner uses `createProcess` directly because `typed-process` can reap a fast
+leader before its process group is captured. Public API changes are described in
+the [migration guide](../migration-guide.md).
 
 ## Concrete implementation owners
 

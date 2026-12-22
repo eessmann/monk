@@ -1,13 +1,9 @@
-# Migrating to the principled translator
+# Migrating to Monk 0.4
 
-For the subsequent indexed architecture cleanup, see the
-[typed API migration guide](design/typed-architecture-migration.md). That pass
-preserves the CLI and ABI 2 while changing Haskell construction APIs. The broader
-translator redesign described below predates it.
-
-The redesign deliberately changes the pre-1.0 API and CLI. The active
-implementation and verification status is in
-[the roadmap](design/translator-todo.md).
+Monk 0.4 deliberately changes the pre-1.0 API and CLI. This guide covers the
+configuration, contracts, results, publication and Fish DSL changes. The
+[roadmap](design/translator-todo.md) lists known defects and unverified
+platforms.
 
 Run output under the [versioned execution profile](design/execution-profile.md).
 It specifies startup options, locale, command requirements and caller obligations
@@ -174,8 +170,9 @@ The bake-off now executes standalone output and records `ShellRunExec`; legacy
 fixture `.mode` sidecars no longer select sourcing for that runner. Use the
 dedicated caller-contract suite for sourceable comparisons. Run
 `monk-tool evidence compare-bakeoff-bash` after the runner to compare raw stdout/stderr
-and status against Bash. The refreshed `--compatible` selector denotes the
-dated shared matching subset, rather than mere translation success.
+and status against Bash. The `--compatible` selector reads
+`scripts/bakeoff-compatible.txt`, a fixed subset on which both translators
+matched Bash, rather than mere translation success.
 
 ## Opt into stable directory operations
 
@@ -243,7 +240,8 @@ precheck.
 
 ## Install or bundle the native runtime
 
-Install both executables with `cabal install exe:monk exe:monk-runtime`.
+Install the translator with `cabal install exe:monk` and the runtime with
+`cargo install --path runtime --locked`.
 Generated support no longer uses Python. Combined/stdout output needs a
 compatible installed runtime when its typed requirements include native
 operations. `--runtime FILE` overrides PATH lookup; the provider must remain
@@ -275,14 +273,13 @@ use `nativeOperationName` for display. `translationStatistics`,
 `sourceGraphStatistics`, and `generatedStatistics` expose structural counts.
 Static native-call sites are not a measurement of launched processes.
 
-
 ABI 2 uses shell profile `bash53-i64` independently of the native target.
 Rebuild/reselect providers for the executing target; an ABI 1 provider cannot
 satisfy an ABI 2 output requirement. Existing immutable generations retain their
 captured providers and are not rewritten. `nativeImageTarget` reports the
 validated image target. Supported target declarations cover x86_64 Linux,
-aarch64 Linux and Apple Silicon Darwin, with actual verification tracked
-separately in the roadmap.
+aarch64 Linux and Apple Silicon Darwin; the roadmap tracks which have been
+executed.
 
 `translationExecutionStrategy`, `sourceGraphExecutionStrategy` and
 `generatedExecutionStrategy` distinguish direct Fish from native-supervised
@@ -296,7 +293,6 @@ comparison: direct or indirect reads of `SHLVL`, private helpers or transport
 state are outside the profile. This restriction leaves ordinary exported
 variables, explicit job PIDs and declared user descriptor effects observable.
 
-
 Direct external calls use a bounded `exec-site` primitive that replaces itself
 with the requested OS executable. This preserves the actual process identity
 and source diagnostics without starting a persistent session for ordinary
@@ -306,10 +302,53 @@ dependencies; implicit Bash interpretation after ENOEXEC is deliberately absent.
 Combining directory operations and EXIT/ERR registration currently rejects with
 `directory-trap-signal` until shared stdio failure state is represented.
 
-
 Direct output-only translations now require the native writer capability.
 In addition to standalone entry, printf/echo greetings need bounded
 support to preserve Bash's closed-stream errors and real SIGPIPE termination.
 This does not select a session owner or narrow the permitted initial streams.
 Retain the captured provider alongside deployed output as for other ABI2
 operations; missing write-builtin capability fails before source effects.
+
+## Fish DSL changes
+
+The public DSL rejects combinations that Fish cannot execute as written.
+
+`Command` carries a grammar index as well as its result role. Ordinary
+invocations have type `Command Atomic ReturnsStatus`; blocks have
+`Command BlockGrammar ReturnsStatus`. Pipelines and asynchronous commands have
+their own grammars. `stage` accepts atomic commands and blocks, so a background
+command or compound job cannot become a pipeline stage; put it in an explicit
+block when that scope is intended.
+
+`return`, `break`, `continue` and `exec` use `ControlGrammar` and cannot form a
+pipeline stage. `exec` has its own constructor and replaces the `DecExec`
+decoration. Executable names are checked `CommandName` values: empty names, NUL
+and Fish's reserved words are refused, because quoting a reserved word does not
+stop Fish from parsing it as grammar. A dynamic executable is an `Executable`
+holding a literal name or a quoted variable, so capture a command substitution
+in a variable first.
+
+`redirect` returns `Redirect`. Use `redirectArg` to add it to a simple command's
+arguments; block builders take `[Redirect]`:
+
+```haskell
+redirectedBlock :: Command BlockGrammar ReturnsStatus
+redirectedBlock =
+  beginWithRedirects
+    (stmt (command "true" []) :| [])
+    [redirect stdout overwrite (fileTarget (str "output"))]
+```
+
+Stream, mode and target witnesses limit redirects to legal forms. Append and
+clobber need file targets; duplication and closure use input or overwrite.
+Combined stdout/stderr redirection only targets output files. The `readWrite`
+constructor is gone because Fish has no `<>` redirect.
+
+`var` and single-element `varIndex` are quoted scalar fields; `vars` and range
+indexing expand to lists. Variable names, loop binders and function parameters
+are opaque `Identifier` values. Literals still work with `OverloadedStrings`, and
+an invalid literal fails at construction. For input, use
+`identifier :: Text -> Either Text Identifier` and report its error.
+
+Bash functions named after Fish control words are rejected with
+`monk.semantic.function-name`.

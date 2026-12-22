@@ -5,7 +5,7 @@ The changelog is available [on GitHub][2].
 
 ## Unreleased
 
-* Replace generated Python support with native Fish and the compiled Haskell
+* Replace generated Python support with native Fish and the compiled Rust
   `monk-runtime`, using a versioned byte protocol and typed operations. Add
   `--runtime` selection and `--managed` executable bundling.
 * Extend arithmetic loops, byte ANSI quotes, comma brace products, bounded
@@ -17,7 +17,10 @@ The changelog is available [on GitHub][2].
   unused state before admission. Expose structural materialization statistics;
   preserve child scripts structurally until rendering.
 * Remove the `Monk.AST` re-export module; import `Language.Fish.DSL` instead.
-
+* Index Fish DSL commands by grammar, check executable and variable names, and
+  remove the `readWrite` redirect. See the migration guide.
+* Split the package into private foundation, host, compiler and publication
+  libraries, and replace the Python tooling with `monk-tool`.
 * Replace the best-effort translator with one private semantic and admitted
   materialization pipeline. Unsupported inputs return diagnostics without
   executable output in both normal and strict mode.
@@ -36,9 +39,9 @@ The changelog is available [on GitHub][2].
   publishers, and atomically replace the entry with explicit recovery results.
 * Preserve the eleven zero-diagnostic main counterexamples, add generated and
   focused differential regressions, and classify excluded syntax explicitly.
-  The roadmap records current evidence and remaining release gates.
+  The roadmap records known defects and unverified platforms.
 * Bound package dependencies and make warnings-as-errors a development flag.
-  Add pinned runtime bootstrap, compiler/runtime CI matrices, abstraction
+  Add pinned reference runtimes, compiler/runtime CI matrices, abstraction
   controls, parity manifests and unpacked-source build/install checks.
 
 ## 0.0.0.0

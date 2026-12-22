@@ -10,10 +10,9 @@ native boundary. Clap 4.6.7 derives the CLI argument envelope using `OsString`;
 protocol headers remain ordered and command arguments retain raw byte spelling,
 including literal `--` and flag-like values. The crate is not published as a library; a narrow CLI entry
 point and checked capability facade leave raw descriptor adoption and signal
-authority private. No project C source or Haskell execution runtime remains.
-The Haskell compiler, typed Fish DSL, semantic admission and publication APIs
-are unchanged. The private compiler-support library retains the pure integer
-specification, digest, ABI metadata and provider checks.
+authority private. There is no project C source.
+The private `monk-foundation` library holds the pure integer specification,
+digest and generated ABI metadata; `monk-host` holds provider checks.
 
 ## Standalone entry
 
@@ -131,7 +130,6 @@ close_range with a bounded fallback; Darwin inventories descriptors independentl
 of the current soft limit. Both use native cwd capabilities after rename/unlink.
 All temporaries use explicit 0600 file / 0700 directory modes.
 
-
 ## Supervised owner and streaming endpoints
 
 A materialized `NativeSession` requirement selects supervised execution. The
@@ -182,18 +180,14 @@ Children and exported functions keep the selected generation's absolute runtime
 path, so later publication does not retarget previously installed functions.
 
 Bundling includes one executable for the validated native target. The verification
-report records its dynamic library dependencies; this is not a universally
+tool (`monk-tool runtime inspect`) records its dynamic library dependencies; this is not a universally
 portable static binary. Static materialization statistics count emitted helper
 definitions, helper references, native operation call sites and Fish bytes,
 including structural embedded child bodies. Measured launches, binary bytes,
 bundle bytes and elapsed times are separate evidence.
 
-
 Portable target declarations do not substitute for execution evidence. The
-[Rust verification report](rust-runtime-verification.md) records tested runtime
-identities, native Darwin package execution and remaining Linux/minimum-OS gates.
-The [roadmap](translator-todo.md) keeps acceptance requirements separate from
-implemented behavior.
+[roadmap](translator-todo.md) lists the unverified Linux and minimum-OS targets.
 
 ## Direct output and exact failures
 
@@ -204,9 +198,8 @@ preserves source diagnostics. The helper owns one result slot and propagates
 status141 through the fixed raise-signal operation so the evaluator terminates
 by actual SIGPIPE. Empty output remains successful even with closed stdout.
 
-This is a necessary exception to the original helper-free greeting target.
-With initially closed stdout, direct Fish printf returned 0 silently where Bash
+The helper is necessary: with initially closed stdout, direct Fish printf returned 0 silently where Bash
 returned 1 with a write-error diagnostic; with an already closed pipe reader,
 Fish returned 1 where Bash terminated by SIGPIPE. Those admitted I/O states were
 not removed from the profile. Silent scalar/control bodies can remain free
-of primitive helpers; standalone stream fidelity still uses the native entry. The approved historical plan is retained unchanged.
+of primitive helpers; standalone stream fidelity still uses the native entry.

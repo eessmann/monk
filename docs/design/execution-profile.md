@@ -2,8 +2,7 @@
 
 `Bash53Signed64Fish46` (`--target-profile bash-5.3-fish-4.6`) is the initial
 execution contract. Exact admission is conditional on this contract. The
-[roadmap](translator-todo.md) records evidence, including unverified platforms
-and remote jobs; a profile declaration is not a runtime version detector.
+[roadmap](translator-todo.md) lists unverified platforms; a profile declaration is not a runtime version detector.
 
 ## Execution environment
 

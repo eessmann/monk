@@ -1,16 +1,14 @@
 # ShellCheck syntax policy
 
-Input dependency: ShellCheck 0.11.0. Refreshed 2026-09-22.
+Input dependency: ShellCheck 0.11.0.
 
-This is the complete constructor inventory, replacing the earlier six-row
-sampling. An **exact envelope** is a conditional policy, not a claim that every
+This is the complete constructor inventory. An **exact envelope** is a conditional policy, not a claim that every
 shape of that constructor works. The normalizer must reject a form outside its
-specified context before producing executable output. The roadmap records
-which envelopes have completed materialization and differential evidence.
+specified context before producing executable output.
 
 `tokenKind` in the authoritative normalizer matches all constructors without a
 wildcard so a dependency extension fails the warning-clean build until reviewed.
-There is no independent allowlist that authorizes a later legacy AST traversal.
+There is no independent allowlist.
 
 | Constructor | Policy | Behavioral requirement / reason |
 | --- | --- | --- |
@@ -146,7 +144,7 @@ command policy under `T_SimpleCommand`, not a new parser constructor. Selecting
 it does not admit declaration inspection, sourceable readonly attributes,
 sparse arrays, arbitrary eval or any unrelated excluded form.
 
-## Directory builtin operand envelope (2026-09-10)
+## Directory builtin operand envelope
 
 Within `T_SimpleCommand`, stable-contract directory calls lower to a dedicated
 semantic operation. The supported forms are `cd DIR`, `cd -- DIR`, `cd -L DIR`,
@@ -179,8 +177,7 @@ the actual PWD and operand; a violation returns/exits with status 125 before
 the attempted directory operation. This guard performs no filesystem target
 precheck.
 
-
-## Standalone builtin context policies (2026-09-22)
+## Standalone builtin context policies
 
 `read` admits literal combined/separate -r, -d, -n, -u and -a options, REPLY,
 scalar destinations or an owned dense array. Delimiter/count/descriptor
@@ -209,7 +206,6 @@ source mapping reject; generated output never invokes Bash eval.
 These forms retain the stricter sourceable boundary. See the
 [semantic audit](translator-audit.md) for storage and inspection exclusions;
 constructor presence alone does not authorize a context.
-
 
 Directory operations combined with EXIT/ERR registration reject through
 `directory-trap-signal`: their shared stdio error state across signal handling

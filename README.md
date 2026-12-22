@@ -5,10 +5,8 @@ execution contract. Unsupported semantics
 produce structured diagnostics and a failure in both normal and strict mode.
 Named approximations require an explicit opt-in.
 
-The [roadmap](docs/design/translator-todo.md) records implemented behavior,
-deliberate exclusions and remaining acceptance gates. The
-[Rust verification report](docs/design/rust-runtime-verification.md) identifies
-the tested runtime, local results and unverified target execution.
+The [roadmap](docs/design/translator-todo.md) lists implemented behavior, known
+defects and unverified platforms.
 
 ## Build and translate
 
@@ -19,7 +17,6 @@ commands](nix/README.md), including the devenv MCP launch configuration:
 ```bash
 devenv shell -- bash -e <<'SCRIPT'
 monk-build
-monk-rust-build
 runtime="$PWD/target/debug/monk-runtime"
 cabal run monk -- script.bash --strict --runtime "$runtime" --output script.fish
 "$runtime" --abi 2 launch script.fish
@@ -89,15 +86,15 @@ signal callbacks remain rejected. A rejection test
 establishes an exclusion; it does not establish implemented functionality.
 Consult the [semantic audit](docs/design/translator-audit.md) and
 [constructor policy](docs/design/shellcheck-syntax-inventory.md) for exact
-boundaries. Old best-effort support claims do not apply to this translator.
+boundaries.
 
 ## Library and architecture
 
 ```text
 ShellCheck syntax and immutable source input
   -> private semantic plan
-  -> admitted materialization plan, including helpers and execution boundaries
-  -> structural Fish DSL
+  -> draft structural Fish, including helpers and execution boundaries
+  -> whole-artifact admission
   -> rendering and publication
 ```
 
@@ -134,10 +131,11 @@ publication and reader consistency; executing scripts can still have their
 declared effects. Use the output publisher, rather than manually writing the
 files returned by inspection accessors.
 
-## Development and evidence
+## Development
 
 ```bash
 devenv shell -- monk-build
+devenv shell -- monk-test
 devenv shell -- monk-rust-build
 devenv shell -- monk-rust-test
 devenv shell -- monk-rust-quality
@@ -158,9 +156,10 @@ exercise failure recovery and concurrent readers and publishers. Skipped
 runtime and platform checks remain explicit evidence gaps.
 
 - [Architecture](docs/design/architecture.md)
-- [Roadmap and acceptance evidence](docs/design/translator-todo.md)
-- [Legacy test migration](docs/design/legacy-test-migration.md)
-- [Bake-off workflow](docs/babelfish-comparison.md)
+- [Roadmap](docs/design/translator-todo.md)
+- [Testing](docs/testing.md)
+- [Migration guide](docs/migration-guide.md)
+- [Babelfish comparison](docs/babelfish-comparison.md)
 
 The [Babelfish comparison](docs/babelfish-comparison.md) separates successful
 translation from agreement with independently executed Bash. Comparison cohorts

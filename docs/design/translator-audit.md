@@ -1,9 +1,7 @@
 # Translator semantic audit
 
-Refreshed 2026-09-23 for the indexed compiler and typed Rust runtime. This document describes the
-conditional admission envelope; test results and platform evidence belong in
-the [typed architecture verification](typed-architecture-verification.md) and
-the earlier [Rust verification report](rust-runtime-verification.md).
+This document describes the conditional admission envelope. Known defects and
+unverified platforms belong in the [roadmap](translator-todo.md).
 
 ## Contract and evidence
 
@@ -24,17 +22,11 @@ An opt-in permits only its named approximation. Rejected input produces no
 executable artifact in either normal or strict translation. Caller promises
 are obligations, not runtime proofs about arbitrary functions or handlers.
 
-The runtime replacement preserves this semantic envelope. Ownership/type tests
-prevent invalid resource reuse but do not establish Bash equivalence by
-themselves: byte, process, signal, publication and packaged execution evidence
-remain independent requirements. See [Rust migration verification](rust-runtime-verification.md).
-
-The indexed cleanup preserves the reviewed admission classifications. It closes
-construction holes in pipeline grammar, redirects, flow evidence, control scopes,
-request arity and publication lifetime. Those type tests supplement execution
-comparisons. Fish control-word function targets now receive a located rejection
-before materialization; accepting such a name never established executable Fish
-semantics. See the [public API migration](typed-architecture-migration.md).
+Ownership and type tests prevent invalid resource reuse and invalid Fish
+construction. They do not establish Bash equivalence by themselves: byte,
+process, signal, publication and packaged execution evidence remain independent
+requirements. Functions named after Fish control words receive a located
+`monk.semantic.function-name` rejection before materialization.
 
 ## Semantic regression responsibilities
 
@@ -78,7 +70,7 @@ these counterexamples independently of old comparison reports.
 | Publication | Verified/flushed immutable generations, target-checked native images and one atomic loader replacement; retained old generations and observed-entry recovery. | Ownership collisions, unsafe destinations, unsupported symlink layouts and cross-target executable reuse. |
 
 These are the implemented conditional admission envelopes. Consult
-[the roadmap](translator-todo.md) for final verification and remaining gaps,
+[the roadmap](translator-todo.md) for known defects and remaining gaps,
 [the full constructor policy](shellcheck-syntax-inventory.md) for syntax, and
 [the architecture](architecture.md) for ownership. Do not interpret this table
 as an unconditional promise about arbitrary Bash syntax or caller state.
@@ -115,8 +107,7 @@ only when the closed child has no transitive external environment consumer;
 export/fallback projections remain intact when external commands can observe
 them. Effects justify removing unused option/IFS/substitution state and
 substitution bookkeeping from ordinary assignments. These optimizations do
-not relax source admission or replace the final suite and benchmark evidence
-recorded in the roadmap.
+not relax source admission.
 
 The lexical directory envelope limits each UTF-8 path component to 255
 bytes and the operand to 4095 bytes. These are lexical admission limits, not
@@ -154,8 +145,7 @@ The current implementation has no general Bash interpreter fallback. Finite
 source/eval text and literal callbacks are parsed by ShellCheck during
 translation; the runtime receives fixed operations and generated Fish regions.
 Capabilities describe required behavior, while the native target describes
-which executable can provide it. The final compiler/runtime/package matrix and
-frozen fixture comparison remain separate evidence in the roadmap.
+which executable can provide it.
 
 Implementation shell-depth inspection is outside the execution profile, even
 when an external program hides the read. The profile preserves the concrete
@@ -175,12 +165,10 @@ text remains excluded by the no-dynamic-Bash-fallback boundary.
 Fish printf can silently return 0 with initially closed stdout where Bash
 returns 1 and a source write diagnostic, and return 1 for a readerless pipe
 where Bash terminates by SIGPIPE. The bounded native write-builtin boundary
-corrects this admitted behavior; it is an explicit
-exception to the historical helper-free greeting optimization requirement.
-The stream contract is unchanged. DirectExecution may use this one writer
+corrects this admitted behavior. DirectExecution may use this one writer
 helper without introducing a session owner or a runtime source interpreter.
 
-Canonical standalone execution now uses `monk-runtime --abi 2 launch FILE
+Canonical standalone execution uses `monk-runtime --abi 2 launch FILE
 [ARGS...]` to record missing stdio before Fish replaces it with read/write
 /dev/null. This is an explicit selected entry mechanism, not a restriction
 removing the closed-stream counterexample. Raw Fish invocation cannot recover

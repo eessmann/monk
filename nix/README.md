@@ -110,8 +110,7 @@ args = ["mcp"]
 Run it in this checkout. `command = "devenv mcp"` asks the host to find an
 executable containing a space and fails. The stdio handshake and tools/list
 were verified with `devenv mcp`; it exposes `search_options`,
-`search_packages`, and process inspection/control. Global Codex settings are
-not changed by this project.
+`search_packages`, and process inspection/control.
 
 Upstream references:
 [devenv inputs](https://devenv.sh/inputs/),

@@ -8,10 +8,10 @@ with `mvdan.cc/sh` and emits Fish by walking the syntax tree. Its upstream READM
 acknowledges incomplete handling of variables and arithmetic.
 See [Babelfish upstream](https://github.com/bouk/babelfish).
 
-This comparison describes the project as of 2026-09-23. It separates observed
-agreement with Bash, admission restrictions and performance. A successful
-translation alone is not a correctness result. The tested Babelfish version is
-1.2.1; the Monk executables are built from the current Rust implementation.
+The measurements below were taken on 2026-09-23 with Babelfish 1.2.1. They have
+not been repeated since: Monk's compiler has been restructured without an intended
+change in admission, so read them as a dated snapshot. A successful translation
+alone is not a correctness result.
 
 ## What Monk preserves
 
@@ -57,19 +57,15 @@ directly with Fish is not an equivalent test of the descriptor contract.
 Managed publication also captures an immutable runtime provider, so a later
 provider replacement cannot silently change an installed program.
 
-## Current agreement with Bash
+## Agreement with Bash
 
-The current comparison uses the frozen 95-fixture corpus defined in
+The comparison uses the frozen 95-fixture corpus defined in
 [`test/evidence/comparison-corpus.json`](../test/evidence/comparison-corpus.json).
 It includes benchmark, golden, integration, real-world and semantic regression
 inputs. The denominator stays fixed; separate effect probes do not enlarge it.
 
-Fresh runs on aarch64 Darwin used Bash 5.3.9, Fish 4.6.0, Babelfish 1.2.1 and
-Monk's final Clap-enabled Rust release. The newly built runtime has the same
-SHA-256 as the retained native verification and performance binary. The
-[current comparison receipt](evidence/babelfish-comparison-2026-09-23.json)
-records the compiler, runtime, collector, corpus and build identities, with
-per-fixture results for both lanes.
+The runs used aarch64 Darwin, Bash 5.3.9, Fish 4.6.0, Babelfish 1.2.1 and an
+optimized Monk runtime.
 
 | Provider / contract | Translation succeeded | Matched Bash | Admitted mismatches | Rejected / failed translation |
 | --- | ---: | ---: | ---: | ---: |
@@ -143,47 +139,25 @@ Haskell baseline: 95.4% smaller. Each workload used three warmups and 20
 alternating paired samples on one Apple M1 Pro running macOS 27.0. All 200
 measured invocations agreed on streams and status; the four script workloads
 also matched independent Bash runs during preparation. Times include process
-launch and stream capture. See the
-[performance receipt](evidence/rust-runtime-performance-2026-09-23.json)
-for identities, every sample and measurement limits.
+launch and stream capture.
 
 These warmed local measurements establish neither a current speed ranking
-against Babelfish nor Linux performance. There is no current comparable
-head-to-head timing, translation-throughput, generated-size or memory result.
-Aggregate performance and process-launch acceptance gates remain open; smaller
-binaries and faster representative operations do not close them.
+against Babelfish nor Linux performance. There is no comparable head-to-head
+timing, translation-throughput, generated-size or memory result.
 
-## Verification and remaining gaps
+## Remaining gaps
 
-The [Rust verification report](design/rust-runtime-verification.md) distinguishes
-source snapshots and executable identities. Its retained evidence includes:
-
-- All 15 ABI suites on the final Cargo release, plus native lifecycle and failure
-  tests for descriptors, signals, interrupted operations and cleanup.
-- 1,262 frozen-Haskell semantic comparisons, 224 CLI comparisons and independent
-  pinned-Bash checks; 11 suitable Miri tests and 14 negative type cases with
-  successful positive controls.
-- Local Haskell integration: 980 translator tests, 38 publication tests and
-  63 tooling tests, with compiler-support and public-boundary checks.
-- An arm64 Darwin package passing the ABI suites and child transport, permitted
-  Apple linkage inspection, and an unpacked source build/install with combined
-  and managed-provider smoke checks.
-
-This is native aarch64 Darwin evidence. Local Cargo checks and Nix evaluation
-for both Linux musl targets do not establish linked static release binaries or
-native Linux behavior. Minimum-supported-macOS execution and the remote CI
-matrix also remain unverified. Invalid-byte pathname cases rejected by the local
-filesystem remain platform gaps. The [roadmap](design/translator-todo.md)
-tracks these acceptance limits.
+These are native aarch64 Darwin results. Linux execution, the minimum supported
+macOS version and invalid-byte pathnames that the local filesystem refuses remain
+unverified. The [roadmap](design/translator-todo.md) tracks these limits.
 
 ## Reproducing the comparison
 
 Use the repository's pinned devenv environment and build both products with
 `devenv shell -- monk-build`. Cargo is the sole runtime builder; Cabal builds the
-compiler and Haskell tooling. Use the pinned Bash and Fish binaries recorded in
-the evidence, and identify Babelfish by its binary digest and package receipt;
-the captured provider is byte-identical to the Nix `babelfish-1.2.1` package.
-Its CLI does not provide a `--version` interface.
+compiler and Haskell tooling. Use the pinned Bash and Fish binaries, and
+identify Babelfish by its binary digest: the measured provider was byte-identical
+to the Nix `babelfish-1.2.1` package. Its CLI does not provide a `--version` interface.
 
 The exact collector is `monk-tool evidence portable-comparison`. First freeze a
 fresh copy of the corpus, then measure it against independent Bash executions.
@@ -228,9 +202,7 @@ Haskell workers. No Python runtime is required. The original three extra
 arithmetic benchmark inputs are unavailable; their identities remain marked
 missing in the corpus and do not contribute to the 95-fixture result.
 
-Superseded reports and raw attempts have been purged. The current comparison,
-the four Rust verification receipts and their supporting local artifacts remain;
-canonical test inputs live under `test/evidence/`. Historical corpus membership
-is test data, not a retained performance claim. Run `cabal test monk-tool-test`
+Raw reports are not kept in the repository; the canonical inputs live under
+`test/evidence/`. Run `cabal test monk-tool-test`
 for collector validation, including rejection of altered fixture hashes,
 metadata, stdin, ordering and cohort membership.
