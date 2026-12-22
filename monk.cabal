@@ -195,11 +195,12 @@ library monk-compiler
                      , Language.Bash.Plan.Normalize.Commands
                      , Language.Bash.Plan.Normalize.Context
                      , Language.Bash.Plan.Normalize.Control
+                     , Language.Bash.Plan.Normalize.Descriptors
+                     , Language.Bash.Plan.Normalize.Expansion
                      , Language.Bash.Plan.Normalize.Literal
                      , Language.Bash.Plan.Normalize.Sources
                      , Language.Bash.Plan.Normalize.State
                      , Language.Bash.Plan.Normalize.Syntax
-                     , Language.Bash.Plan.Normalize.Words
                      , Language.Bash.Plan.Operator
                      , Language.Fish.DSL
                      , Language.Fish.DSL.Argument

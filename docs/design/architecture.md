@@ -201,14 +201,32 @@ context with the finite facts and the separate source-suspension discoveries.
 Callers read it through queries and change it only through named transitions:
 assign, unset or forget bindings, invalidate after a function call or ERR
 callback, enter and leave a body of a given kind, record descriptor and
-directory operations, select a branch outcome and join. `Words`, `Commands`,
-`Control` and `Sources` orchestrate syntax over those transitions; the pure
-array-shape algebra stays in `Language.Bash.Plan.Facts`. Scope-indexed
-statements retain loop, return and argv witnesses; body kinds distinguish
-functions, sources, children and callbacks. Entry bodies additionally retain
-the exact compilation owner and entry contract. Every transition opens a fresh
-flow world, and dense-array updates prove and apply their shape transition in
-the current world after normalizing the operand.
+directory operations, select a branch outcome and join. The pure array-shape
+algebra stays in `Language.Bash.Plan.Facts`.
+
+The main normalizer dispatches each statement to the module that owns its
+concept:
+
+- `Expansion` owns words, patterns, arithmetic and process substitution.
+- `Descriptors` owns redirections and heredocs, including descriptor
+  availability and the effects allowed before a file opens.
+- `Control` owns statement lists, child regions, branches, loops, cases and
+  function definitions.
+- `Sources` owns text normalized as its own document: sourced files, proved
+  eval programs and literal trap handlers.
+- `Commands` owns calls, bindings, conditions and builtin operands.
+
+Each module takes at most one recursion parameter. `Descriptors`, `Control` and
+`Sources` take the statement normalizer; `Expansion` and `Commands` take the
+child normalizer that `Control` derives from it. An expansion therefore reaches
+statements only through an isolated child whose exit restores the caller's
+facts, so a call can read its function's facts after its argument words.
+
+Scope-indexed statements retain loop, return and argv witnesses; body kinds
+distinguish functions, sources, children and callbacks. Entry bodies
+additionally retain the exact compilation owner and entry contract. Every
+transition opens a fresh flow world, and dense-array updates prove and apply
+their shape transition in the current world after normalizing the operand.
 
 `Language.Bash.Plan.Effects` folds that same semantic plan to close child
 captures and finite function dependencies; it does not walk ShellCheck again.

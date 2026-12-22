@@ -8,6 +8,8 @@ module Language.Bash.Plan.Normalize.Context
   ( SourceDocument (..),
     NormalizationResult (..),
     Normalize,
+    StatementNormalizer,
+    ChildNormalizer,
     scopedControl,
     scopedLoop,
     documentName,
@@ -75,6 +77,14 @@ instance Monad NormalizationResult where
   NormalizationNeedsSource request resume >>= next = NormalizationNeedsSource request (resume >=> next)
 
 type Normalize scope = StateT (Normalization scope) NormalizationResult
+
+-- | Open recursion into the statement normalizer. Every concept module takes
+-- at most one recursion parameter: this one, or the child region derived from
+-- it by the control module.
+type StatementNormalizer = forall scope. Token -> Normalize scope (P.Statement scope)
+
+-- | Normalize statements as an isolated child whose facts end with it.
+type ChildNormalizer scope = Token -> [Token] -> Normalize scope P.ChildRegion
 
 scopedControl ::
   (forall result. Control.Control outer -> (forall scope. Control.BodyRoot kind scope -> Control.Control scope -> result) -> result) ->

@@ -77,6 +77,22 @@ unitPlannedFlowFactTests =
         "local declaration right sides observe the pre-command scope"
         "x=outer; f() { local x=inner y=\"$x\"; printf '%s:%s\\n' \"$x\" \"$y\"; }; f"
         "inner:outer\n",
+      exactScriptCase
+        "a function redefined inside its own argument keeps the caller's definition"
+        "f() { printf 'outer:%s\\n' \"$1\"; }; g() { f \"$1\"; }; f \"$(f() { printf 'inner:%s' \"$1\"; }; f child)\"; f again; g later"
+        "outer:inner:child\nouter:again\nouter:later\n",
+      exactScriptCase
+        "a function redefined inside its own argument keeps the caller's writes"
+        "x=start; f() { x=outer; printf '%s\\n' \"$1\"; }; f \"$(f() { x=inner; printf '%s' \"$x\"; }; f)\"; printf '%s\\n' \"$x\""
+        "inner\nouter\n",
+      rejectedScriptCase
+        "a call invalidates constants despite a redefinition in its own argument"
+        "cmd=printf; f() { cmd=echo; }; f \"$(f() { :; }; f)\"; $cmd '%s\\n' x"
+        (MkDiagnosticCode "monk.semantic.dynamic-command"),
+      rejectedScriptCase
+        "a call keeps its resolution effects despite a redefinition in its own argument"
+        "f() { PATH=/nowhere; }; f \"$(f() { :; })\"; . ./dependency.bash"
+        (MkDiagnosticCode "monk.semantic.source-resolution-state"),
       rejectedScriptCase
         "an earlier case arm invalidates a numeric fact retained by the final arm"
         "x=1; case a in a) x=oops ;; b) true ;; esac; printf '%s\\n' \"$((x))\""
