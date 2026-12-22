@@ -17,6 +17,7 @@ import System.Directory (Permissions (..), createDirectory, doesFileExist, getPe
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.IO (hClose)
+import System.Info (os)
 import System.Posix.Files (createNamedPipe, createSymbolicLink, ownerReadMode, ownerWriteMode, unionFileModes)
 import System.Posix.IO (OpenMode (ReadWrite), closeFd, createPipe, defaultFileFlags, fdToHandle, fdWrite, openFd)
 import System.Process (CreateProcess (..), StdStream (..), createProcess, getPid, proc, waitForProcess)
@@ -99,13 +100,13 @@ runDescriptors ctx = do
               "rpc run 7 directory-output source.sh 14 pwd 1 bytes",
               "set closedout $response[2]",
               "rpc fd-close 7 2",
-              "rpc run 7 directory-output source.sh 15 cd 2 ignored",
+              "rpc run 7 directory-output source.sh 15 cd 2 retained",
               "set closederr $response[2]",
               "rpc fd-pop 7",
               "printf 'closed=%s,%s\\n' $closedout $closederr"
             ]
     result <- runFish ctx directory body ""
-    checkResult "directory virtual descriptors" (0, "closed=1,0\n", "ignored") result
+    checkResult "directory virtual descriptors" (0, "closed=1,0\n", if os == "darwin" then "retained" else "") result
     B.readFile output >>= check "virtual stdout" . (== "current-directory")
     B.readFile errors >>= check "virtual stderr" . (== "directory-diagnosticsource.sh: line 14: pwd: write error: Bad file descriptor\n")
   withWorkspace $ \directory -> do

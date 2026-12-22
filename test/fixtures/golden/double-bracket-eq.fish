@@ -68,6 +68,7 @@ else
 end
 builtin set --global __monk_plan_0_status 0
 function __monk_plan_0_write --inherit-variable __monk_plan_0_native_path
+  builtin set --local --unexport --unpath x $x
   builtin printf "%s\\0" $argv | command "$__monk_plan_0_native_path" --abi 2 write-builtin
   builtin set --local __monk_plan_0_writer_status "$status"
   if builtin test "$__monk_plan_0_writer_status" '=' 141

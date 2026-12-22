@@ -6,9 +6,10 @@
 module Language.Fish.Translator.Invocation (materializeInvokeWords, materializePrefixedInvoke) where
 
 import Control.Monad.State.Strict (gets)
+import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
-import Language.Bash.Plan.Name (SourceName, callCommand, callNameText)
+import Language.Bash.Plan.Name (SourceName, callCommand, callNameText, sourceIdentifier)
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Context
@@ -105,8 +106,9 @@ directWriter name = do
   needNative NativeWrite "Bash output errno and signal semantics"
   frame <- gets materialFrame
   helpers <- gets materialHelpers
+  bindings <- gets materialBindings
   unless (NativeRuntime.nativeWriterName frame `elem` Helpers.names helpers) $
-    registerHelpers [NativeRuntime.nativeWriterDefinition frame]
+    registerHelpers [NativeRuntime.nativeWriterDefinition frame (S.map sourceIdentifier bindings)]
   range <- gets materialRange
   pure (NativeRuntime.nativeWriterInvocation frame range name . map argumentExpression)
 

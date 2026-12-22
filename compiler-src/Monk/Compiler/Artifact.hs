@@ -132,7 +132,7 @@ materializeNative admissible root frame (body, commands, writesOutput) = do
   let operations = nativeOperations final
       complete
         | S.null (S.delete NativeLaunch operations) = standaloneBindingGuards bindings <> body
-        | otherwise = standaloneGuards frame bindings (NativeRuntime.nativeRuntimeSetup cfg frame operations <> [NativeRuntime.nativeWriterDefinition frame | writesOutput] <> body)
+        | otherwise = standaloneGuards frame bindings (NativeRuntime.nativeRuntimeSetup cfg frame operations <> [NativeRuntime.nativeWriterDefinition frame bindings | writesOutput] <> body)
   pure (draftArtifact startupOrder admissible (MkScript complete) final)
   where
     -- Reported in the order the program meets them.

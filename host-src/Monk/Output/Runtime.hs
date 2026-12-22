@@ -20,10 +20,13 @@ import Monk.Runtime.Compatibility (checkRuntimeFile)
 import Monk.Runtime.Digest (sha256)
 import Monk.Runtime.NativeTarget (runtimeABI, runtimeTarget)
 import Monk.Translation.Types
-import System.Directory (findExecutable, getTemporaryDirectory, makeAbsolute, removeFile)
+import System.Directory (findExecutable, getTemporaryDirectory, makeAbsolute, removeDirectoryRecursive)
+import System.FilePath ((</>))
 import System.IO qualified as IO
 import System.IO.Error (ioError, userError)
-import System.Posix.Files (setFileMode)
+import System.Posix.Files (ownerModes)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (WriteOnly), defaultFileFlags, fdToHandle, openFd)
+import System.Posix.Temp (mkdtemp)
 
 data NativeRuntimeImage = MkNativeRuntimeImage BS.ByteString Text (S.Set NativeOperation)
   deriving stock (Eq)
@@ -59,17 +62,14 @@ captureNativeRuntime selection operations = do
       RuntimeGeneration _ -> ioError (userError "an installed provider is required when capturing a runtime image")
     bytes <- BS.readFile provider
     temporary <- getTemporaryDirectory
-    checked <- bracket (IO.openBinaryTempFile temporary "monk-runtime-image") cleanup $ \(path, handle) -> do
-      BS.hPut handle bytes
-      IO.hClose handle
-      setFileMode path 0o700
+    checked <- bracket (mkdtemp (temporary </> "monk-runtime-image")) removeDirectoryRecursive $ \directory -> do
+      let path = directory </> "monk-runtime"
+      -- Linux refuses to execute a file that any process holds open for writing,
+      -- so concurrently started children must not inherit this descriptor.
+      bracket (openFd path WriteOnly defaultFileFlags {exclusive = True, creat = Just ownerModes, cloexec = True} >>= fdToHandle) IO.hClose (`BS.hPut` bytes)
       validateNativeRuntimeFile path operations
     pure (MkNativeRuntimeImage bytes (decodeUtf8 (sha256 bytes)) operations <$ checked)
   pure (either (Left . show) id result)
-  where
-    cleanup (path, handle) = do
-      _ <- try @IOException (IO.hClose handle)
-      removeFile path
 
 -- | Validate the exact staged executable, rather than reopening its provider.
 validateNativeRuntimeFile :: FilePath -> S.Set NativeOperation -> IO (Either Text ())

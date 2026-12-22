@@ -487,7 +487,10 @@ pub fn dispatch(args: &[Bytes], inherited: Streams) -> io::Result<i32> {
     Ok(code)
 }
 fn run(table: table::Table, script: &[u8], arguments: &[Bytes]) -> io::Result<(i32, Option<i32>)> {
-    let diagnostic = if native::initial_descriptor_open(2) {
+    // Bash reports through stdio. After a write to a closed stderr fails, Darwin
+    // keeps the text buffered and emits it once the descriptor is restored;
+    // glibc discards it, so Linux has no original stream to fall back on.
+    let diagnostic = if cfg!(target_os = "macos") && native::initial_descriptor_open(2) {
         Some(native::inherited_fd(2)?)
     } else {
         None
