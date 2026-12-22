@@ -181,10 +181,11 @@ fn user(
         } => {
             let mut output = table::copy(streams)?;
             if descriptor.get() == 2 {
-                output.remove(&source(1)?);
-                if let Some(fd) = streams.get(&source(2)?).map(AsFd::as_fd).or(diagnostic) {
-                    output.insert(source(1)?, native::duplicate_private(fd)?);
-                }
+                // A diagnostic without a destination is lost, not a failed write.
+                let Some(fd) = streams.get(&source(2)?).map(AsFd::as_fd).or(diagnostic) else {
+                    return native::spawn_status(0);
+                };
+                output.insert(source(1)?, native::duplicate_private(fd)?);
             }
             writer(
                 asynchronous,

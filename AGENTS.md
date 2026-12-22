@@ -17,7 +17,7 @@ Monk is a Haskell translator from Bash to Fish.
 
 ## Build, Test, and Development Commands
 
-Use the pinned devenv Rust nightly, GHC 9.12.2 or 9.14.1, and Cabal; CI uses Cabal 3.16.1. Runtime comparisons require Bash 5.3 and Fish 4.6 or newer.
+Use the pinned devenv Rust nightly, GHC 9.12.4 or 9.14.1, and Cabal; CI uses Cabal 3.16.1. Runtime comparisons require Bash 5.3 and Fish 4.6 or newer.
 
 - `devenv shell -- monk-build`: build the Cargo runtime and Haskell libraries/executables.
 - `devenv shell -- monk-test`: run the normal Cargo and Cabal suites.

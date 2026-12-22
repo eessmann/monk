@@ -8,7 +8,7 @@ envelope and the [architecture](architecture.md) names the owning modules.
 
 | Area | Behavior and boundary |
 | --- | --- |
-| Build | Cargo builds the Rust 2024 runtime on pinned nightly 2026-09-23. Devenv runs Cargo and the Simple Cabal build. GHC 9.14.1 is the default compiler and GHC 9.12.2 the compatibility lane. |
+| Build | Cargo builds the Rust 2024 runtime on pinned nightly 2026-09-23. Devenv runs Cargo and the Simple Cabal build. GHC 9.14.1 is the default compiler and GHC 9.12.4 the compatibility lane. |
 | Semantic admission | One private semantic plan classifies exact behavior, named opt-in approximations and rejections. `Monk.Compiler.Admission` owns every whole-artifact decision. There is no Bash interpreter or legacy fallback. |
 | Runtime ABI 2 | `bash53-i64`, ABI metadata generated from `protocol/abi2.tsv`, raw byte framing, original-stream capture, typed descriptor ownership, prepared launches and immutable provider capture. Haskell keeps the pure integer specification for folding and differential tests. |
 | Selective supervision | Proven scalar, control and function programs use native Fish directly. A session owner handles user descriptors, child identities, pipelines, background lifetime and waiting when required. |

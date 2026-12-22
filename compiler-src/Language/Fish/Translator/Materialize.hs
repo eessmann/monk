@@ -79,7 +79,8 @@ lowerStatements suppressed statements@(firstStatement : remaining) = do
     Just (native, rest, usesWriter) -> do
       when usesWriter $ do
         needNative NativeWrite "Bash output errno and signal semantics"
-        registerHelpers [NativeRuntime.nativeWriterDefinition frame]
+        bindings <- gets materialBindings
+        registerHelpers [NativeRuntime.nativeWriterDefinition frame (S.map sourceIdentifier bindings)]
       capture <- captureStatus
       after <- lowerStatements suppressed rest
       pure (native <> [capture] <> after)

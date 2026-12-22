@@ -47,11 +47,11 @@ jobs:
       matrix:
         include:
           - {runner: ubuntu-24.04, compiler: ghc9141, fish: pinned}
-          - {runner: ubuntu-24.04, compiler: ghc9122, fish: pinned}
+          - {runner: ubuntu-24.04, compiler: ghc9124, fish: pinned}
           - {runner: ubuntu-24.04, compiler: ghc9141, fish: moving}
-          - {runner: ubuntu-24.04, compiler: ghc9122, fish: moving}
-          - {runner: macos-14, compiler: ghc9141, fish: pinned}
-          - {runner: macos-14, compiler: ghc9122, fish: pinned}
+          - {runner: ubuntu-24.04, compiler: ghc9124, fish: moving}
+          - {runner: macos-15, compiler: ghc9141, fish: pinned}
+          - {runner: macos-15, compiler: ghc9124, fish: pinned}
     steps:
     - uses: actions/checkout@v5
     - uses: cachix/install-nix-action@v31
@@ -124,7 +124,7 @@ jobs:
           - target: aarch64-linux
             runner: ubuntu-24.04-arm
           - target: aarch64-darwin
-            runner: macos-14
+            runner: macos-15
     env:
       MONK_PACKAGE_TARGET: ${{ matrix.target }}
     steps:

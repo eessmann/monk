@@ -29,21 +29,26 @@ nativeRuntimeDefinition frame bindings =
             (helperName frame NativeHelper)
             [FuncUnknownFlag "--no-scope-shadowing"]
             []
-            (bodyNE (shadows <> [invoke]))
+            (bodyNE (unexportedBindings bindings <> [invoke]))
         )
     )
   where
-    shadows = [assignList [SetLocal, SetUnexport, SetUnpath] name (listVar name) | name <- S.toAscList (S.delete "PWD" bindings)]
     invoke = nativePathInvocation frame [arg (listVar "argv")]
+
+-- | Shadow source exports around a private runtime call. Linux rejects any exec
+-- whose environment holds a string of 128 KiB or more, but a Bash builtin never
+-- execs and so works with exports of any size.
+unexportedBindings :: Set Identifier -> [FishStatement]
+unexportedBindings bindings = [assignList [SetLocal, SetUnexport, SetUnpath] name (listVar name) | name <- S.toAscList (S.delete "PWD" bindings)]
 
 -- | One source-output boundary preserves errno diagnostics and real SIGPIPE.
 -- The status slot belongs to this helper, not to each scalar operand or call.
 nativeWriterName :: Frame -> Text
 nativeWriterName frame = helperName frame WriterHelper
 
-nativeWriterDefinition :: Frame -> FishStatement
-nativeWriterDefinition frame =
-  Stmt (Function (MkFishFunction (nativeWriterName frame) [FuncCaptureVariable (slot frame SlotNativePath)] [] (producer :| [save, terminate, Stmt (ReturnScalar (slotValue frame SlotWriterStatus))])))
+nativeWriterDefinition :: Frame -> Set Identifier -> FishStatement
+nativeWriterDefinition frame bindings =
+  Stmt (Function (MkFishFunction (nativeWriterName frame) [FuncCaptureVariable (slot frame SlotNativePath)] [] (bodyNE (unexportedBindings bindings <> [producer, save, terminate, Stmt (ReturnScalar (slotValue frame SlotWriterStatus))]))))
   where
     producer = Stmt (Pipeline (MkFishJobPipeline False [] (builtin "printf" [literalArg "%s\\0", arg (listVar "argv")]) [PipeTo [] (nativeCall frame ThroughPath CliWriteBuiltin [])]))
     save = assign [SetLocal] (slot frame SlotWriterStatus) (scalarVar "status")
