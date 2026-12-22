@@ -16,9 +16,10 @@ import Data.Text qualified as T
 import Language.Bash.Arithmetic.Plan
 import Language.Fish.DSL.Argument (argumentExpression)
 import Language.Fish.DSL.Internal
+import Language.Fish.Translator.Frame (Frame, Helper (IntegerHelper), NativeEntry (ThroughHelper), helperCommand, helperName, nativeCall)
 import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
 import Language.Fish.Translator.Primitive qualified as Primitive
-import Monk.Runtime.Abi2 (CliOpcode (CliInteger), cliOpcodeName)
+import Monk.Runtime.Abi2 (CliOpcode (CliInteger))
 import Monk.Runtime.Integer qualified as Integer
 import Monk.Translation.Types (NativeOperation (NativeInteger), RuntimeRequirement, nativeRuntimeRequirement)
 
@@ -34,13 +35,13 @@ data ArithmeticMaterialization = MkArithmeticMaterialization
   deriving stock (Eq, Show)
 
 materializeArithmetic ::
-  Text ->
+  Frame ->
   Text ->
   (Text -> FishExpr TStr) ->
   (Text -> FishExpr TStr -> [FishStatement]) ->
   ArithmeticExpr ->
   Either Text ArithmeticMaterialization
-materializeArithmetic nativeHelper prefix getter setter expression
+materializeArithmetic frame prefix getter setter expression
   | validPrefix prefix,
     Just value <- constantValue expression =
       pure (MkArithmeticMaterialization [] (ExprLiteral (show value)) (ExprLiteral (if value == 0 then "1" else "0")) (ExprLiteral "") (ExprLiteral "") [] [])
@@ -65,7 +66,6 @@ materializeArithmetic nativeHelper prefix getter setter expression
           }
     errorName = prefix <> "_error"
     originName = prefix <> "_error_origin"
-    helperName = nativeHelper <> "_integer"
     temporary index = prefix <> "_v" <> show index
     fresh = do
       index <- State.get
@@ -80,7 +80,7 @@ materializeArithmetic nativeHelper prefix getter setter expression
       packetName <- fresh
       let packet = ExprVariable (VarAll (compilerIdentifier packetName))
           member index = ExprQuotedVariable (VarIndex (compilerIdentifier packetName) (IndexSingle (ExprNumLiteral index)))
-          capture = Stmt (builtin "set" [ExprVal (ExprLiteral packetName), ExprVal (ExprCommandSubst (Stmt (Command (compilerCommandName helperName) (map argumentExpression (Primitive.primitiveFields request))) NE.:| []))])
+          capture = Stmt (builtin "set" [ExprVal (ExprLiteral packetName), ExprVal (ExprCommandSubst (Stmt (Command (helperCommand frame IntegerHelper) (map argumentExpression (Primitive.primitiveFields request))) NE.:| []))])
           validPacket = builtin "test" [ExprVal (ExprCommandSubst (Stmt (builtin "count" [ExprVal packet]) NE.:| [])), ExprVal (ExprLiteral "="), ExprVal (ExprLiteral "3")]
           accepted = conditional (equal (member 1) (ExprLiteral "ok")) [assign valueName (member 2)] [assign errorName (member 3), retainOrigin origin]
       pure ([guardSuccess [capture, conditional validPacket [accepted] (failure origin "runtime-helper-failure")]], variable valueName)
@@ -157,7 +157,7 @@ materializeArithmetic nativeHelper prefix getter setter expression
       Stmt
         ( Function
             MkFishFunction
-              { funcName = helperName,
+              { funcName = helperName frame IntegerHelper,
                 funcFlags = [FuncUnknownFlag "--no-scope-shadowing"],
                 funcParams = [],
                 funcBody =
@@ -167,7 +167,7 @@ materializeArithmetic nativeHelper prefix getter setter expression
                             False
                             []
                             (Stmt (Decorated DecBuiltin (Command "printf" [ExprVal (ExprLiteral "%s\\0"), ExprVal (ExprVariable (VarAll "argv"))])))
-                            [PipeTo [] (Stmt (Command (compilerCommandName nativeHelper) [ExprVal (ExprLiteral "--abi"), ExprVal (ExprLiteral "2"), ExprVal (ExprLiteral (toText (cliOpcodeName CliInteger)))]))]
+                            [PipeTo [] (nativeCall frame ThroughHelper CliInteger [])]
                         )
                     )
                     NE.:| []

@@ -24,6 +24,7 @@ import Language.Fish.Translator.Child qualified as Child
 import Language.Fish.Translator.Context
 import Language.Fish.Translator.Directory qualified as Directory
 import Language.Fish.Translator.Emission (Emission, emit, renderEmission)
+import Language.Fish.Translator.Frame
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
 import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
 import Language.Fish.Translator.Invocation qualified as Invocation
@@ -81,7 +82,7 @@ data PipelineMode = RunPipeline | SpawnPipeline
 lowerSessionPipeline :: Bool -> PipelineMode -> NonEmpty P.ChildRegion -> Materialize scope [FishStatement]
 lowerSessionPipeline suppressed mode regions = do
   stages <- traverse sessionStage regions
-  pipefail <- runtimeName "pipefail"
+  pipefail <- runtimeSlot SlotPipefail
   saved <- forM stages $ \stage -> do
     name <- fresh "stage"
     pure $ do
@@ -104,14 +105,14 @@ lowerStatements suppressed statements@(firstStatement : remaining) = do
   session <- gets materialSession
   traps <- gets materialTraps
   errexit <- gets materialErrexitRelevant
-  prefix <- gets materialPrefix
+  frame <- gets materialFrame
   let eligible = entryMode config == Standalone && not session && not traps && not errexit
   root <- gets materialRoot
-  case if eligible then Native.nativeRegionPrefix root prefix (prefix <> "status") statements else Nothing of
+  case if eligible then Native.nativeRegionPrefix root frame statements else Nothing of
     Just (native, rest, usesWriter) -> do
       when usesWriter $ do
         needNative NativeWrite "Bash output errno and signal semantics"
-        registerHelpers [NativeRuntime.nativeWriterDefinition prefix]
+        registerHelpers [NativeRuntime.nativeWriterDefinition frame]
       capture <- captureStatus
       after <- lowerStatements suppressed rest
       pure (native <> [capture] <> after)
@@ -153,9 +154,9 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     saved <- fresh "pattern_subject"
     patternEmission <- Words.materializePatternParts wordMaterializer patternValue
     when (Pattern.sourceRequiresRuntime patternValue) (needNative NativePattern "Quote-aware conditional byte pattern")
-    native <- runtimeName "native"
+    frame <- gets materialFrame
     capture <- captureStatus
-    status <- runtimeName "status"
+    status <- runtimeSlot SlotStatus
     zero <- setSourceStatus (ExprLiteral "0")
     one <- setSourceStatus (ExprLiteral "1")
     guardStatements <- errexitGuard suppressed
@@ -163,7 +164,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       subjectValue <- subjectEmission
       emit [assign [SetLocal] saved subjectValue]
       parts <- patternEmission
-      pure ([Pattern.matchPattern (identifierText native) (scalarVar saved) parts, capture] <> [ifStatements [testEquals (scalarVar status) "0"] [one] [zero] | inverted] <> guardStatements)
+      pure ([Pattern.matchPattern frame (scalarVar saved) parts, capture] <> [ifStatements [testEquals (scalarVar status) "0"] [one] [zero] | inverted] <> guardStatements)
   P.NumericCondition operator (P.Literal left) (P.Literal right) -> do
     result <- either (\message -> lift (Left (planDiagnostic "numeric-constant" (decodeUtf8 message) :| []))) pure (Integer.integerValue (encodeUtf8 (Operator.comparisonName operator)) [encodeUtf8 left, encodeUtf8 right])
     status <- setSourceStatus (ExprLiteral (if result == 0 then "1" else "0"))
@@ -196,8 +197,8 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     modify' (\s -> s {materialAssignment = True})
     body <- lowerStatements suppressed values
     modify' (\s -> s {materialAssignment = previous})
-    marker <- runtimeName "substitution_executed"
-    result <- runtimeName "substitution_status"
+    marker <- runtimeSlot SlotSubstitutionExecuted
+    result <- runtimeSlot SlotSubstitutionStatus
     zero <- setSourceStatus (ExprLiteral "0")
     substitution <- setSourceStatus (scalarVar result)
     guardStatements <- errexitGuard suppressed
@@ -226,8 +227,8 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     target <- bindingName name
     status <- setSourceStatus (ExprLiteral "0")
     grouped <- gets materialAssignment
-    prefix <- gets materialPrefix
-    pure (renderEmission (fmap (\value -> Binding.writeBinding (Binding.bindingRuntime prefix (identifierText target)) storage value <> [status | not grouped]) valueEmission))
+    frame <- gets materialFrame
+    pure (renderEmission (fmap (\value -> Binding.writeBinding (Binding.bindingRuntime (framePrefix frame) (identifierText target)) storage value <> [status | not grouped]) valueEmission))
   P.AssignArray storage name values -> Words.materializeArrayWrite wordMaterializer storage name values False
   P.AppendArray storage name values -> Words.materializeArrayWrite wordMaterializer storage name values True
   P.AssignArrayElement storage name index scalar -> do
@@ -239,8 +240,8 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
   P.Erase name -> do
     target <- bindingName name
     status <- setSourceStatus (ExprLiteral "0")
-    prefix <- gets materialPrefix
-    pure (Binding.eraseBinding (Binding.bindingRuntime prefix (identifierText target)) <> [status])
+    frame <- gets materialFrame
+    pure (Binding.eraseBinding (Binding.bindingRuntime (framePrefix frame) (identifierText target)) <> [status])
   P.SetArguments target wordsValue -> do
     root <- gets materialRoot
     Control.consumeSetArguments root target `seq` pure ()
@@ -250,27 +251,25 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
   P.DirectoryOperation operation -> do
     needNative NativeDirectory "Parent directory transition and actual diagnostics"
     prefix <- fresh "directory_"
-    runtime <- gets materialPrefix
-    status <- runtimeName "status"
-    range <- gets materialRange
+    frame <- gets materialFrame
+    status <- runtimeSlot SlotStatus
     guardStatements <- errexitGuard suppressed
     mode <- gets (entryMode . materialConfig)
     supervised <- gets materialSession
-    let origin = maybe "<input>" (srcFile . rangeStart) range
-        line = maybe "1" (show . srcLine . rangeStart) range
+    location@(origin, _) <- diagnosticOrigin
     traps <- gets materialTraps
     incoming <- fresh "directory_incoming"
-    let terminate = if traps then [assign [SetGlobal] (compilerIdentifier runtime <> "pending_signal") (ExprLiteral "13"), Traps.exitWithStatusAt runtime (ExprLiteral origin) (scalarVar incoming)] else [Session.request runtime Request.FinishBrokenPipe, builtin "exit" [arg (ExprLiteral "141")]]
-    pure ([assign [SetLocal] incoming (scalarVar status) | supervised && traps] <> Directory.directoryStatements supervised mode (identifierText prefix) runtime (identifierText status) origin line operation <> [ifStatements [testEquals (scalarVar status) "141"] terminate [] | supervised] <> guardStatements)
+    let terminate = if traps then [assign [SetGlobal] (slot frame SlotPendingSignal) (ExprLiteral "13"), Traps.exitWithStatusAt frame (ExprLiteral origin) (scalarVar incoming)] else [Session.request frame Request.FinishBrokenPipe, builtin "exit" [arg (ExprLiteral "141")]]
+    pure ([assign [SetLocal] incoming (scalarVar status) | supervised && traps] <> Directory.directoryStatements supervised mode frame prefix location operation <> [ifStatements [testEquals (scalarVar status) "141"] terminate [] | supervised] <> guardStatements)
   P.SetOption option enabled -> do
-    name <- runtimeName (case option of P.Errexit -> "errexit"; P.Pipefail -> "pipefail")
+    name <- runtimeSlot (case option of P.Errexit -> SlotErrexit; P.Pipefail -> SlotPipefail)
     status <- setSourceStatus (ExprLiteral "0")
     pure [assign [] name (ExprLiteral (if enabled then "1" else "0")), status]
   P.And left right -> lowerConjunction True left right
   P.Or left right -> lowerConjunction False left right
   P.Negate statement -> do
     body <- lowerStatement True statement
-    status <- runtimeName "status"
+    status <- runtimeSlot SlotStatus
     zero <- setSourceStatus (ExprLiteral "0")
     one <- setSourceStatus (ExprLiteral "1")
     pure (body <> [ifStatements [testEquals (scalarVar status) "0"] [one] [zero]])
@@ -278,7 +277,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     predicateBody <- lowerStatements True predicate
     yesBody <- lowerStatements suppressed yes
     noBody <- lowerStatements suppressed no
-    status <- runtimeName "status"
+    status <- runtimeSlot SlotStatus
     zero <- setSourceStatus (ExprLiteral "0")
     pure (predicateBody <> [ifStatements [testEquals (scalarVar status) "0"] (if null yesBody then [zero] else yesBody) (if null noBody then [zero] else noBody)])
   P.ShiftArguments target count -> do
@@ -305,7 +304,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       modify' (\material -> material {materialLoops = LoopFrame target result incrementActions loopDepth : previous})
       bodyValue <- lowerStatements suppressed body
       modify' (\material -> material {materialLoops = previous})
-      status <- runtimeName "status"
+      status <- runtimeSlot SlotStatus
       finalStatus <- setSourceStatus (scalarVar result)
       failedStatus <- setSourceStatus (ExprLiteral "1")
       guards <- errexitGuard suppressed
@@ -320,13 +319,13 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     predicateBody <- lowerStatements True predicate
     bodyValue <- lowerStatements suppressed body
     modify' (\material -> material {materialLoops = previous})
-    status <- runtimeName "status"
+    status <- runtimeSlot SlotStatus
     let check = if inverted then Stmt (Not (Command "test" [arg (scalarVar status), arg (ExprLiteral "="), arg (ExprLiteral "0")])) else testEquals (scalarVar status) "0"
     resultStatus <- setSourceStatus (scalarVar result)
     pure [assign [SetLocal] result (ExprLiteral "0"), Stmt (While (condition (predicateBody <> [check])) (bodyNE (bodyValue <> [assign [] result (scalarVar status)])) []), resultStatus]
   P.ForLoop storage name wordsValue loopBody -> do
     target <- bindingName name
-    prefix <- gets materialPrefix
+    frame <- gets materialFrame
     argumentEmission <- Region.fieldsEmission <$> Words.materializeWords wordMaterializer wordsValue
     P.withForBody loopBody $ \root loopTarget body -> withControlScope root $ do
       result <- fresh "loop_status"
@@ -337,7 +336,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       modify' (\material -> material {materialLoops = previous})
       values <- fresh "for_values"
       iteration <- fresh "iteration"
-      status <- runtimeName "status"
+      status <- runtimeSlot SlotStatus
       resultStatus <- setSourceStatus (scalarVar result)
       pure $
         renderEmission $
@@ -345,7 +344,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
             ( \arguments ->
                 [ builtin "set" (arg (ExprLiteral (identifierText values)) : map argumentExpression arguments),
                   assign [SetLocal] result (ExprLiteral "0"),
-                  Stmt (For iteration (ExprVariable (VarAll values)) (bodyNE ([statement | name /= "_", statement <- Binding.writeBinding (Binding.bindingRuntime prefix (identifierText target)) storage (scalarVar iteration)] <> bodyValue <> [assign [] result (scalarVar status)])) []),
+                  Stmt (For iteration (ExprVariable (VarAll values)) (bodyNE ([statement | name /= "_", statement <- Binding.writeBinding (Binding.bindingRuntime (framePrefix frame) (identifierText target)) storage (scalarVar iteration)] <> bodyValue <> [assign [] result (scalarVar status)])) []),
                   resultStatus
                 ]
             )
@@ -354,28 +353,28 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
   P.DefineFunction name body -> do
     needProgram (RequiresFishFeature FunctionScopeSharing) "Bash dynamic function scope"
     bodyValue <- P.withScopedBody body $ \root statements -> withDescriptorRoot root (lowerStatements False statements)
-    status <- runtimeName "status"
+    status <- runtimeSlot SlotStatus
     zero <- setSourceStatus (ExprLiteral "0")
     cfg <- gets materialConfig
-    prefix <- gets materialPrefix
+    frame <- gets materialFrame
     identityTag <- gets materialIdentity
     helpers <- gets materialHelpers
     wrapper <- fresh "function_entry"
     nativeOperations <- gets (foldMap (\case RequiresNativeRuntime _ _ operations -> operations; _ -> mempty) . M.keys . materialRequirements)
     traps <- gets materialTraps
-    let directBody = [statement | traps, statement <- Traps.functionEntry prefix] <> bodyValue <> [Stmt (ReturnScalar (if null bodyValue then ExprLiteral "0" else scalarVar status))]
-        framedBody = sourceableEntry cfg nativeOperations prefix identityTag (scalarVar (compilerIdentifier prefix <> "incoming")) (identifierText wrapper) [] (Helpers.definitions helpers) bodyValue
+    let directBody = [statement | traps, statement <- Traps.functionEntry frame] <> bodyValue <> [Stmt (ReturnScalar (if null bodyValue then ExprLiteral "0" else scalarVar status))]
+        framedBody = sourceableEntry cfg nativeOperations frame identityTag (slotValue frame SlotIncoming) (identifierText wrapper) [] (Helpers.definitions helpers) bodyValue
         sharedBody =
           [ ifStatements
-              [testEquals (scalarVar (compilerIdentifier prefix <> "active")) identityTag]
+              [testEquals (slotValue frame SlotActive) identityTag]
               directBody
               (boundaryFailure "incompatible active translation frame")
           ]
         completeBody =
           if entryMode cfg == Sourceable
-            then [assign [SetLocal] (compilerIdentifier prefix <> "incoming") (scalarVar "status"), ifStatements [builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral (prefix <> "active"))]] sharedBody framedBody]
+            then [assign [SetLocal] (slot frame SlotIncoming) (scalarVar "status"), ifStatements [builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral (slotName frame SlotActive))]] sharedBody framedBody]
             else directBody
-        definition = Stmt (Function (MkFishFunction name ([FuncUnknownFlag "--no-scope-shadowing"] <> [FuncCaptureVariable (compilerIdentifier (NativeRuntime.runtimePathName prefix)) | entryMode cfg == Sourceable && not (S.null nativeOperations)]) [] (bodyNE completeBody)))
+        definition = Stmt (Function (MkFishFunction name ([FuncUnknownFlag "--no-scope-shadowing"] <> [FuncCaptureVariable (slot frame SlotNativePath) | entryMode cfg == Sourceable && not (S.null nativeOperations)]) [] (bodyNE completeBody)))
     pure [definition, zero]
   P.SourceBody request body -> do
     needProgram (RequiresFishFeature FunctionScopeSharing) "Owned source return and caller scope"
@@ -386,7 +385,7 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     modify' (\material -> material {materialReturnDepth = currentDepth, materialDeferCompletion = False})
     bodyValue <- P.withScopedBody body $ \root statements -> withControlScope root (lowerStatements suppressed statements)
     modify' (\material -> material {materialReturnDepth = previousReturn, materialDeferCompletion = deferred})
-    status <- runtimeName "status"
+    status <- runtimeSlot SlotStatus
     argumentEmission <-
       if null (P.sourceRequestArguments request)
         then pure (pure [SomeArgument (ListArgument (ExprVariable (VarAll "argv")))])
@@ -423,8 +422,8 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
       else do
         invocations <- traverse (childMaterialization Child.IsolatedChild) regions
         prefix <- fresh "pipeline"
-        pipefail <- runtimeName "pipefail"
-        let result = Child.materializePipeline (identifierText prefix) (scalarVar pipefail) invocations
+        pipefail <- runtimeSlot SlotPipefail
+        let result = Child.materializePipeline prefix (scalarVar pipefail) invocations
         traverse_ mergeRequirement (Child.pipelineRequirements result)
         status <- setSourceStatus (Child.pipelineStatus result)
         guardStatements <- errexitGuard suppressed
@@ -443,25 +442,25 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
           pure ([emitSessionRequest emitter (Request.Spawn (Request.singleBody body)), captured] <> cleanup)
   P.Wait wordsValue -> do
     arguments <- Region.fieldsEmission <$> Words.materializeWords wordMaterializer wordsValue
-    prefix <- gets materialPrefix
+    frame <- gets materialFrame
     (origin, line) <- diagnosticOrigin
     captured <- captureStatus
     guards <- errexitGuard suppressed
-    pure $ renderEmission $ fmap (\fields -> [Session.request prefix (Request.Wait (Request.Site (ExprLiteral origin) (ExprLiteral line)) fields), captured] <> guards) arguments
+    pure $ renderEmission $ fmap (\fields -> [Session.request frame (Request.Wait (Request.Site (ExprLiteral origin) (ExprLiteral line)) fields), captured] <> guards) arguments
   P.SetTrap kind handler -> do
-    prefix <- gets materialPrefix
+    frame <- gets materialFrame
     zero <- setSourceStatus (ExprLiteral "0")
     case handler of
-      Nothing -> pure (Traps.install prefix kind Nothing <> [zero])
+      Nothing -> pure (Traps.install frame kind Nothing <> [zero])
       Just statements -> do
         name <- fresh "trap_body"
         previousCallback <- gets materialCallback
         modify' (\material -> material {materialCallback = True})
         body <- P.withScopedBody statements $ \root bodyStatements -> withDescriptorRoot root (lowerStatements False bodyStatements)
         modify' (\material -> material {materialCallback = previousCallback})
-        status <- runtimeName "status"
+        status <- runtimeSlot SlotStatus
         let definition = Stmt (Function (MkFishFunction (identifierText name) [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE (body <> [Stmt (ReturnScalar (scalarVar status))]))))
-        pure ([definition] <> Traps.install prefix kind (Just (identifierText name)) <> [zero])
+        pure ([definition] <> Traps.install frame kind (Just (identifierText name)) <> [zero])
   P.ArithmeticCommand site expression bindings -> do
     result <- arithmeticMaterialization expression bindings
     success <- setSourceStatus (Arithmetic.arithmeticStatus result)
@@ -488,21 +487,21 @@ lowerStatementNode suppressed (P.Statement _ node) = case node of
     lowerConjunction onSuccess left right = do
       first <- lowerStatement True left
       second <- lowerStatement suppressed right
-      status <- runtimeName "status"
+      status <- runtimeSlot SlotStatus
       let branch = if onSuccess then ifStatements [testEquals (scalarVar status) "0"] second [] else ifStatements [testEquals (scalarVar status) "0"] [] second
       pure (first <> [branch])
     lowerExit name value = do
-      resultEmission <- maybe (pure . scalarVar <$> runtimeName "status") (Words.materializeScalar wordMaterializer) value
+      resultEmission <- maybe (pure . scalarVar <$> runtimeSlot SlotStatus) (Words.materializeScalar wordMaterializer) value
       remaining <- gets materialReturnDepth
       unwind <- if name == "return" then unwindDescriptors remaining else pure []
       traps <- gets materialTraps
-      prefix <- gets materialPrefix
+      frame <- gets materialFrame
       origin <- diagnosticOriginExpression
-      pure (renderEmission (fmap (\result -> unwind <> [if traps && name == "exit" then Traps.exitWithStatusAt prefix origin result else if name == "return" then Stmt (ReturnScalar result) else builtin name [arg result]]) resultEmission))
+      pure (renderEmission (fmap (\result -> unwind <> [if traps && name == "exit" then Traps.exitWithStatusAt frame origin result else if name == "return" then Stmt (ReturnScalar result) else builtin name [arg result]]) resultEmission))
 
 lowerOwnedRedirects :: Bool -> [P.Redirection] -> P.Statement scope -> Materialize scope [FishStatement]
 lowerOwnedRedirects suppressed redirects statement = do
-  prefix <- gets materialPrefix
+  frame <- gets materialFrame
   depth <- gets materialDescriptorDepth
   failed <- fresh "redirect_status"
   operations <- traverse lowerOwnedRedirect redirects
@@ -517,31 +516,31 @@ lowerOwnedRedirects suppressed redirects statement = do
   failureStatus <- setSourceStatus (scalarVar failed)
   guards <- errexitGuard suppressed
   let apply statements = ifStatements [testEquals (scalarVar failed) "0"] (statements <> [assign [] failed (scalarVar "status")]) []
-  pure (renderEmission (fmap (\body -> [Session.request prefix Request.FdPush, assign [SetLocal] failed (scalarVar "status")] <> map apply operations <> [ifStatements [testEquals (scalarVar failed) "0"] (body <> [Session.request prefix Request.FdPop] <> [guardStatement | simple, guardStatement <- guards]) ([failureStatus, Session.request prefix Request.FdPop] <> guards)]) invocation))
+  pure (renderEmission (fmap (\body -> [Session.request frame Request.FdPush, assign [SetLocal] failed (scalarVar "status")] <> map apply operations <> [ifStatements [testEquals (scalarVar failed) "0"] (body <> [Session.request frame Request.FdPop] <> [guardStatement | simple, guardStatement <- guards]) ([failureStatus, Session.request frame Request.FdPop] <> guards)]) invocation))
 
 lowerOwnedRedirect :: P.Redirection -> Materialize scope [FishStatement]
 lowerOwnedRedirect redirect = do
-  prefix <- gets materialPrefix
+  frame <- gets materialFrame
   site <- diagnosticSite
   let open fd mode path = do
         value <- Words.materializeScalar wordMaterializer path
-        pure (renderEmission (fmap (\expression -> [Session.request prefix (Request.FdOpen site (fromIntegral fd) mode expression)]) value))
+        pure (renderEmission (fmap (\expression -> [Session.request frame (Request.FdOpen site (fromIntegral fd) mode expression)]) value))
   case redirect of
     P.OpenDescriptor fd _ endpoint@P.ProcessSubstitution {} -> do
       value <- Words.materializeScalar wordMaterializer endpoint
-      pure (renderEmission (fmap (const [Session.request prefix (Request.FdEndpoint site (fromIntegral fd) (Session.endpointLease prefix))]) value))
+      pure (renderEmission (fmap (const [Session.request frame (Request.FdEndpoint site (fromIntegral fd) (Session.endpointLease frame))]) value))
     P.OpenDescriptor fd mode path -> open fd (case mode of P.ReadFile -> Request.ReadFile; P.WriteFile -> Request.WriteFile; P.AppendFile -> Request.AppendFile; P.ReadWriteFile -> Request.ReadWriteFile) path
     P.NullDescriptor fd input -> open fd (if input then Request.ReadFile else Request.WriteFile) (P.Literal "/dev/null")
-    P.DuplicateDescriptor target source _ -> pure [Session.request prefix (Request.FdDup site (fromIntegral target) (fromIntegral source))]
-    P.CloseDescriptor fd _ -> pure [Session.request prefix (Request.FdClose (fromIntegral fd))]
+    P.DuplicateDescriptor target source _ -> pure [Session.request frame (Request.FdDup site (fromIntegral target) (fromIntegral source))]
+    P.CloseDescriptor fd _ -> pure [Session.request frame (Request.FdClose (fromIntegral fd))]
     P.InputDescriptor fd scalar newline -> do
       value <- Words.materializeScalar wordMaterializer scalar
-      pure (renderEmission (fmap (\expression -> [Session.request prefix (Request.FdData (fromIntegral fd) (if newline then ExprStringConcat expression (ExprLiteral "\n") else expression))]) value))
+      pure (renderEmission (fmap (\expression -> [Session.request frame (Request.FdData (fromIntegral fd) (if newline then ExprStringConcat expression (ExprLiteral "\n") else expression))]) value))
 
 lowerRead :: Bool -> P.ReadOptions -> P.ReadTarget -> Materialize scope [FishStatement]
 lowerRead suppressed options target = do
-  prefix <- gets materialPrefix
-  ifs <- runtimeName "ifs"
+  frame <- gets materialFrame
+  ifs <- runtimeSlot SlotIfs
   site <- diagnosticSite
   captured <- captureStatus
   guards <- errexitGuard suppressed
@@ -550,17 +549,17 @@ lowerRead suppressed options target = do
     P.ReadScalars names -> maybe (lift (Left (planDiagnostic "read-target" "A scalar read needs at least one destination" :| []))) (pure . Request.ScalarVariables . fmap snd) (NE.nonEmpty names)
     P.ReadArray {} -> pure Request.ArrayVariable
   let request = Request.Read site (fromIntegral (P.readDescriptor options)) (P.readRaw options) (P.readDelimiter options) (fromIntegral <$> P.readCount options) (scalarVar ifs) destination
-      value index = ExprQuotedVariable (VarIndex (compilerIdentifier prefix <> "session_fields") (IndexSingle (ExprNumLiteral (index + 1))))
+      value index = slotElement frame SlotSessionFields (index + 1)
       write (index, (storage, name)) = do
         actual <- bindingName name
-        pure (Binding.writeBinding (Binding.bindingRuntime prefix (identifierText actual)) storage (value index))
+        pure (Binding.writeBinding (Binding.bindingRuntime (framePrefix frame) (identifierText actual)) storage (value index))
   assignments <- case target of
     P.ReadReply storage -> write (1, (storage, "REPLY"))
     P.ReadScalars names -> concat <$> traverse write (zip [1 ..] names)
     P.ReadArray storage name -> do
       actual <- bindingName name
-      pure (arrayWrite storage (identifierText actual) (identifierText actual) [arg (Request.replyExpression request prefix)])
-  pure ([Session.request prefix request, captured, ifStatements [testEquals (value 0) "1"] assignments []] <> guards)
+      pure (arrayWrite storage (identifierText actual) (identifierText actual) [arg (Request.replyExpression request frame)])
+  pure ([Session.request frame request, captured, ifStatements [testEquals (value 0) "1"] assignments []] <> guards)
 
 lowerDirectRedirects :: Bool -> [P.Redirection] -> P.Statement scope -> Materialize scope [FishStatement]
 lowerDirectRedirects suppressed redirects statement = do
@@ -623,7 +622,7 @@ childMaterialization :: Child.ChildMode -> P.ChildRegion -> Materialize scope Ch
 childMaterialization mode region = do
   needNative NativeChildRun "Owned child launch"
   prefix <- fresh "child"
-  runtimePrefix <- gets materialPrefix
+  frame <- gets materialFrame
   suppressed <- gets materialSuppressed
   supervised <- gets materialSession
   traps <- gets materialTraps
@@ -631,30 +630,20 @@ childMaterialization mode region = do
   definitions <- fmap concat $ forM (M.toAscList (P.childFunctions region)) $ \(name, body) ->
     lowerStatement False (P.Statement (P.childRange region) (P.DefineFunction name body))
   bodyValue <- P.withScopedBody (P.childBody region) $ \root statements -> withDescriptorRoot root (lowerStatements suppressed statements)
-  let body = [assign [SetGlobal] (compilerIdentifier runtimePrefix <> "source_origin") (ExprLiteral (maybe "<input>" (srcFile . rangeStart) (P.childRange region))) | traps] <> bodyValue
+  let body = [assign [SetGlobal] (slot frame SlotSourceOrigin) (ExprLiteral (maybe "<input>" (srcFile . rangeStart) (P.childRange region))) | traps] <> bodyValue
   helpers <- gets materialHelpers
   modify' (\s -> s {materialHelpers = previousHelpers})
   ownedBindings <- gets materialBindings
-  actualBindings <- S.fromList . map identifierText <$> traverse bindingName (S.toAscList (P.childVariables region <> (if P.childNeedsEnvironment region then ownedBindings else mempty)))
-  ownerPrefix <- gets materialPrefix
-  actualArrays <- S.fromList . map identifierText <$> traverse bindingName (S.toAscList (P.childArrays region))
-  let bindings = (actualBindings S.\\ actualArrays) <> foldMap (Binding.bindingRuntimeNames . Binding.bindingRuntime ownerPrefix) actualBindings
-  let runtime =
-        Child.MkChildRuntime
-          runtimePrefix
-          (runtimePrefix <> "status")
-          (runtimePrefix <> "errexit")
-          (runtimePrefix <> "suppress")
-          (S.fromList ([runtimePrefix <> role | role <- ["status", "errexit", "pipefail", "suppress", "ifs", "active", "substitution_executed", "substitution_status", "native_path", "last_pid"]] <> [runtimePrefix <> "source_origin" | traps]))
-          (NativeRuntime.runtimeHelperName runtimePrefix)
-          suppressed
-          supervised
-          traps
+  actualBindings <- S.fromList <$> traverse bindingName (S.toAscList (P.childVariables region <> (if P.childNeedsEnvironment region then ownedBindings else mempty)))
+  actualArrays <- S.fromList <$> traverse bindingName (S.toAscList (P.childArrays region))
+  let bindings = (actualBindings S.\\ actualArrays) <> S.map compilerIdentifier (foldMap (Binding.bindingRuntimeNames . Binding.bindingRuntime (framePrefix frame) . identifierText) actualBindings)
+      child = childFrame frame mode traps
+      execution = Child.MkChildExecution suppressed supervised
   result <-
     either
       (\message -> lift (Left (planDiagnostic "child-materialization" message :| [])))
       pure
-      (Child.materializeChild (identifierText prefix) mode runtime bindings actualArrays (helperClosure (Helpers.definitions helpers) (body <> definitions <> [Traps.exitWithStatus runtimePrefix (scalarVar (compilerIdentifier runtimePrefix <> "status")) | traps]) <> definitions) body)
+      (Child.materializeChild prefix child execution bindings actualArrays (helperClosure (Helpers.definitions helpers) (body <> definitions <> [Traps.exitWithStatus frame (slotValue frame SlotStatus) | traps]) <> definitions) body)
   traverse_ mergeRequirement (Child.childRequirements result)
   needProgram (RequiresFishFeature FunctionScopeSharing) "Owned child body and dynamic function closure"
   pure result
@@ -665,7 +654,7 @@ lowerCase suppressed scalar arms = do
   input <- fresh "case_value"
   mode <- fresh "case_mode"
   result <- fresh "case_status"
-  status <- runtimeName "status"
+  status <- runtimeSlot SlotStatus
   armBodies <- forM arms $ \(P.CaseArm patterns body ending) -> do
     matches <- Words.materializePatterns wordMaterializer input patterns
     bodyValue <- lowerStatements suppressed body

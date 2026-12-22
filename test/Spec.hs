@@ -39,6 +39,7 @@ import Unit.PlannedTraps
 import Unit.PlannedWordContexts
 import Unit.Pretty
 import Unit.Refactor
+import Unit.RuntimeFrame
 import Unit.SemanticAdmission
 import Unit.SessionRequest
 import Unit.Source
@@ -92,6 +93,7 @@ tests =
       unitPlannedInputTests,
       plannedSourceableTests,
       unitPlannedTrapTests,
+      unitRuntimeFrameTests,
       unitContractTests,
       unitTranslatorMonadTests,
       unitPipefailTests,

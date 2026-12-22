@@ -21,7 +21,7 @@ import Language.Bash.Arithmetic.Plan (BinaryOperator, UnaryOperator, binaryOpcod
 import Language.Bash.Plan.Operator (PatternTrim (..), Replacement (..))
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal
-import Language.Fish.Translator.Identifier (compilerCommandName)
+import Language.Fish.Translator.Frame (Frame, NativeEntry (ThroughHelper), nativeCall)
 import Monk.Runtime.Abi2
 import Numeric (showHex)
 
@@ -93,15 +93,15 @@ primitiveFields = \case
     scalar = SomeArgument . ScalarArgument
     literal = scalar . ExprLiteral
 
-primitiveCommand :: Text -> Primitive operation -> [JobPipeCont] -> FishCommand Compound TStatus
-primitiveCommand helper request continuations =
+primitiveCommand :: Frame -> Primitive operation -> [JobPipeCont] -> FishCommand Compound TStatus
+primitiveCommand frame request continuations =
   Pipeline
     ( MkFishJobPipeline
         False
         []
         (Stmt (Decorated DecBuiltin (Command "printf" (ExprVal (ExprLiteral "%s\\0") : map argumentExpression (primitiveFields request)))))
-        (PipeTo [] (Stmt (Command (compilerCommandName helper) (map (ExprVal . ExprLiteral) ["--abi", "2", toText (cliOpcodeName (primitiveOpcode request))]))) : continuations)
+        (PipeTo [] (nativeCall frame ThroughHelper (primitiveOpcode request) []) : continuations)
     )
 
-primitiveStatement :: Text -> Primitive operation -> FishStatement
-primitiveStatement helper request = Stmt (primitiveCommand helper request [])
+primitiveStatement :: Frame -> Primitive operation -> FishStatement
+primitiveStatement frame request = Stmt (primitiveCommand frame request [])

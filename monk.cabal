@@ -221,6 +221,7 @@ library monk-compiler
                      , Language.Fish.Translator.Context
                      , Language.Fish.Translator.Directory
                      , Language.Fish.Translator.Emission
+                     , Language.Fish.Translator.Frame
                      , Language.Fish.Translator.HelperRegistry
                      , Language.Fish.Translator.Identifier
                      , Language.Fish.Translator.Invocation
@@ -391,6 +392,7 @@ test-suite monk-test
                      , Unit.PlannedFlowFacts
                      , Unit.PlannedIsolation
                      , Unit.PlannedSourceable
+                     , Unit.RuntimeFrame
                      , Unit.Contract
                      , Unit.Source
                      , Unit.SourceResolution

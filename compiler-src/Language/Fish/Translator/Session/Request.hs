@@ -31,7 +31,7 @@ where
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal (FishExpr (..), FishIndex (..), FishType (..), FishVarRef (..), Identifier, Script, identifierText)
 import Language.Fish.Translator.Emission (Emission, emit)
-import Language.Fish.Translator.Identifier (compilerIdentifier)
+import Language.Fish.Translator.Frame (Frame, Slot (SlotLastPid, SlotSessionEndpoint, SlotSessionFields), slot)
 import Language.Fish.Translator.Statement (arg, builtin)
 import Monk.Runtime.Abi2
 
@@ -151,11 +151,11 @@ requestArguments request = case request of
   where
     opcode operation = (literal (toText (sessionOpcodeName operation)) :|)
 
-replyExpression :: Request operation -> Text -> FishExpr (ReplyShape operation)
-replyExpression request prefix = case request of
-  Read {} -> ExprVariable (VarIndex (compilerIdentifier (prefix <> "session_fields")) (IndexRange (Just (ExprNumLiteral 2)) Nothing))
-  Substitution {} -> ExprVariable (VarAll (compilerIdentifier (prefix <> "session_endpoint")))
-  Spawn {} -> ExprQuotedVariable (VarScalar (compilerIdentifier (prefix <> "last_pid")))
+replyExpression :: Request operation -> Frame -> FishExpr (ReplyShape operation)
+replyExpression request frame = case request of
+  Read {} -> ExprVariable (VarIndex (slot frame SlotSessionFields) (IndexRange (Just (ExprNumLiteral 2)) Nothing))
+  Substitution {} -> ExprVariable (VarAll (slot frame SlotSessionEndpoint))
+  Spawn {} -> ExprQuotedVariable (VarScalar (slot frame SlotLastPid))
   Capture {} -> status
   FdClose {} -> status
   FdData {} -> status

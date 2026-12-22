@@ -11,8 +11,9 @@ import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Context
 import Language.Fish.Translator.Emission (Emission, emit, renderEmission)
+import Language.Fish.Translator.Frame
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
-import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
+import Language.Fish.Translator.Identifier (compilerCommandName)
 import Language.Fish.Translator.Native qualified as Native
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
 import Language.Fish.Translator.Region qualified as Region
@@ -37,12 +38,12 @@ invocationMaterializer words = InvocationMaterializer lowerPrefixedInvoke lowerI
     lowerPrefixedInvoke :: Bool -> [(P.Storage, Text, P.Scalar)] -> P.CallTarget -> [P.Word] -> Materialize scope (Emission [FishStatement])
     lowerPrefixedInvoke suppressed assignments target wordsValue = do
       arguments <- Words.materializeWords words wordsValue
-      prefix <- gets materialPrefix
+      frame <- gets materialFrame
       frozen <- forM assignments $ \(_, name, scalar) -> do
         value <- Words.materializeScalar words scalar
         actual <- bindingName name
         saved <- fresh "prefix_value"
-        let installValue operand = [assign [SetLocal, SetExport, SetUnpath] actual operand, assign [SetLocal] (compilerIdentifier prefix <> "binding_export_" <> actual) (ExprLiteral "--export"), assignList [SetLocal] (compilerIdentifier prefix <> "binding_environment_" <> actual) (ExprListLiteral [])]
+        let installValue operand = [assign [SetLocal, SetExport, SetUnpath] actual operand, assign [SetLocal] (slot frame (SlotBindingExport actual)) (ExprLiteral "--export"), assignList [SetLocal] (slot frame (SlotBindingEnvironment actual)) (ExprListLiteral [])]
         pure (assign [SetLocal] saved (ExprLiteral ""), fmap (\expression -> installValue expression <> [assign [] saved (scalarVar actual)]) value, installValue (scalarVar saved))
       body <- lowerInvocation suppressed target
       let declarations = [declaration | (declaration, _, _) <- frozen]
@@ -66,27 +67,27 @@ invocationMaterializer words = InvocationMaterializer lowerPrefixedInvoke lowerI
         _ -> do
           arguments <- Words.materializeWords words wordsValue
           body <- lowerInvocation suppressed target
-          prefix <- gets materialPrefix
+          frame <- gets materialFrame
           let endpoint = \case P.OneField P.ProcessSubstitution {} -> True; _ -> False
-          pure (fmap (\fields -> body fields <> [Session.request prefix Request.ReleaseSubstitutions | any endpoint wordsValue]) (Region.fieldsEmission arguments))
+          pure (fmap (\fields -> body fields <> [Session.request frame Request.ReleaseSubstitutions | any endpoint wordsValue]) (Region.fieldsEmission arguments))
 
     lowerInvocation :: Bool -> P.CallTarget -> Materialize scope ([SomeArgument] -> [FishStatement])
     lowerInvocation suppressed target = do
       capture <- captureStatus
       guardStatements <- errexitGuard suppressed
       supervised <- gets materialSession
-      prefix <- gets materialPrefix
+      frame <- gets materialFrame
       case target of
         P.Builtin name | supervised && name `elem` ["printf", "echo"] -> do
           site <- diagnosticSite
           origin <- diagnosticOriginExpression
-          sourceStatus <- runtimeName "status"
+          sourceStatus <- runtimeSlot SlotStatus
           traps <- gets materialTraps
           incoming <- fresh "writer_incoming"
-          let terminate = if traps then [assign [SetGlobal] (compilerIdentifier prefix <> "pending_signal") (ExprLiteral "13"), Traps.exitWithStatusAt prefix origin (scalarVar incoming)] else [Session.request prefix Request.FinishBrokenPipe, builtin "exit" [arg (ExprLiteral "141")]]
-          pure $ \fields -> [assign [SetLocal] incoming (scalarVar sourceStatus) | traps] <> [Session.request prefix (Request.Run (Request.singleBody (Request.WriterStage site (if name == "printf" then Request.Printf else Request.Echo) fields))), capture, ifStatements [testEquals (scalarVar sourceStatus) "141"] terminate []] <> guardStatements
+          let terminate = if traps then [assign [SetGlobal] (slot frame SlotPendingSignal) (ExprLiteral "13"), Traps.exitWithStatusAt frame origin (scalarVar incoming)] else [Session.request frame Request.FinishBrokenPipe, builtin "exit" [arg (ExprLiteral "141")]]
+          pure $ \fields -> [assign [SetLocal] incoming (scalarVar sourceStatus) | traps] <> [Session.request frame (Request.Run (Request.singleBody (Request.WriterStage site (if name == "printf" then Request.Printf else Request.Echo) fields))), capture, ifStatements [testEquals (scalarVar sourceStatus) "141"] terminate []] <> guardStatements
         P.Function name -> do
-          suppression <- runtimeName "suppress"
+          suppression <- runtimeSlot SlotSuppress
           saved <- fresh "caller_suppression"
           pure $ \fields ->
             let call = Stmt (Command (compilerCommandName name) (map argumentExpression fields))
@@ -108,12 +109,12 @@ invocationMaterializer words = InvocationMaterializer lowerPrefixedInvoke lowerI
     directWriter :: Text -> Materialize scope ([SomeArgument] -> FishStatement)
     directWriter name = do
       needNative NativeWrite "Bash output errno and signal semantics"
-      prefix <- gets materialPrefix
+      frame <- gets materialFrame
       helpers <- gets materialHelpers
-      unless (NativeRuntime.nativeWriterName prefix `elem` Helpers.names helpers) $
-        registerHelpers [NativeRuntime.nativeWriterDefinition prefix]
+      unless (NativeRuntime.nativeWriterName frame `elem` Helpers.names helpers) $
+        registerHelpers [NativeRuntime.nativeWriterDefinition frame]
       range <- gets materialRange
-      pure (NativeRuntime.nativeWriterInvocation prefix range name . map argumentExpression)
+      pure (NativeRuntime.nativeWriterInvocation frame range name . map argumentExpression)
 
     literalWord :: P.Word -> Maybe Text
     literalWord (P.OneField (P.Literal value)) = Just value

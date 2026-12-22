@@ -15,6 +15,7 @@ import Language.Fish.Translator.Binding qualified as Binding
 import Language.Fish.Translator.Child qualified as Child
 import Language.Fish.Translator.Context
 import Language.Fish.Translator.Emission (Emission, emit, renderEmission)
+import Language.Fish.Translator.Frame
 import Language.Fish.Translator.Pattern qualified as Pattern
 import Language.Fish.Translator.Primitive qualified as Primitive
 import Language.Fish.Translator.Region qualified as Region
@@ -60,38 +61,38 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
             let (mode, scalar) = case part of P.QuotedExpansion value -> (Primitive.QuotedExpansion, value); P.LiteralExpansion value -> (Primitive.LiteralExpansion, value); P.SplitExpansion value -> (Primitive.SplitExpansion, value)
             value <- Region.captureScalar (fresh "expansion_part") (lowerScalar scalar)
             pure (mode, value)
-          ifs <- runtimeName "ifs"
+          ifs <- runtimeSlot SlotIfs
           needNative NativeExpansion "Composed quote-aware splitting and pathname expansion"
-          native <- runtimeName "native"
+          frame <- gets materialFrame
           temporary <- fresh "expanded_fields"
           pure $ do
             values <- frozen
-            emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement (identifierText native) (Primitive.ExpandFields (scalarVar ifs) values))))
+            emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement frame (Primitive.ExpandFields (scalarVar ifs) values))))
             pure [listArgument temporary]
       P.PathnameFieldValues patternValue ->
         Region.closedSequence <$> do
           parts <- lowerPatternParts patternValue
           needNative NativeGlob "Quote-aware pathname expansion"
-          native <- runtimeName "native"
+          frame <- gets materialFrame
           needProgram (RequiresFishFeature NulDelimitedCapture) "Pathname byte transport"
           temporary <- fresh "pathname_fields"
           pure $ do
             values <- parts
-            emit (captureList temporary (Pattern.expandPathname (identifierText native) values))
+            emit (captureList temporary (Pattern.expandPathname frame values))
             pure [listArgument temporary]
       P.ScalarField (P.Literal value) -> pure (Region.closedSingle (ExprLiteral value))
       P.ScalarField scalar -> Region.runFields (Region.scalarField <$> Region.captureScalar (fresh "field") (lowerScalar scalar))
       P.SplitFieldValues scalar ->
         Region.closedSequence <$> do
           value <- lowerScalar scalar
-          ifs <- runtimeName "ifs"
+          ifs <- runtimeSlot SlotIfs
           needNative NativeSplit "Bash IFS field splitting"
-          native <- runtimeName "native"
+          frame <- gets materialFrame
           needProgram (RequiresFishFeature NulDelimitedCapture) "IFS field transport"
           temporary <- fresh "fields"
           pure $ do
             expression <- value
-            emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement (identifierText native) (Primitive.SplitFields (scalarVar ifs) expression))))
+            emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement frame (Primitive.SplitFields (scalarVar ifs) expression))))
             pure [listArgument temporary]
       P.QuotedArgumentValues (P.Literal "") (P.Literal "") False -> pure (Region.closedSequence (pure [listArgument "argv"]))
       P.QuotedArgumentValues before after force -> lowerQuotedFields "argv" "argv" before after force
@@ -110,14 +111,14 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
       savedPrefix <- fresh (role <> "_prefix")
       suffix <- lowerScalar after
       needNative NativeArgv "Quoted argument prefix and suffix cardinality"
-      native <- runtimeName "native"
+      frame <- gets materialFrame
       needProgram (RequiresFishFeature NulDelimitedCapture) "Quoted argument field transport"
       temporary <- fresh (role <> "_fields")
       pure $ Region.closedSequence $ do
         prefixValue <- prefix
         emit [assign [SetLocal] savedPrefix prefixValue]
         suffixValue <- suffix
-        let producer = Primitive.primitiveStatement (identifierText native) (Primitive.QuotedArguments (scalarVar savedPrefix) suffixValue force (ExprVariable (VarAll target)))
+        let producer = Primitive.primitiveStatement frame (Primitive.QuotedArguments (scalarVar savedPrefix) suffixValue force (ExprVariable (VarAll target)))
         emit (captureList temporary (nulCaptureStatement producer))
         pure [listArgument temporary]
 
@@ -156,8 +157,8 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
       P.PlatformBytes darwinBytes linuxBytes -> do
         temporary <- fresh "platform_bytes"
         needNative NativePlatformBytes "Platform-dependent Bash ANSI quoted bytes"
-        helper <- runtimeName "native"
-        pure (emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement (identifierText helper) (Primitive.PlatformBytes darwinBytes linuxBytes)))) >> pure (scalarVar temporary))
+        frame <- gets materialFrame
+        pure (emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement frame (Primitive.PlatformBytes darwinBytes linuxBytes)))) >> pure (scalarVar temporary))
       P.AppendValue name value -> do
         rhs <- lowerScalar value
         saved <- fresh "append_rhs"
@@ -171,24 +172,24 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
         subject <- fresh "parameter_subject"
         parts <- lowerPatternParts patternValue
         needNative NativePatternParts "Quote-aware byte parameter pattern"
-        helper <- runtimeName "native"
+        frame <- gets materialFrame
         temporary <- fresh "parameter_transform"
         needProgram (RequiresFishFeature NulDelimitedCapture) "Parameter byte transport"
         pure $ do
           expression <- value
           emit [assign [SetLocal] subject expression]
           patternParts <- parts
-          emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement (identifierText helper) (Primitive.TrimPattern operation (scalarVar subject) patternParts))))
+          emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement frame (Primitive.TrimPattern operation (scalarVar subject) patternParts))))
           pure (scalarVar temporary)
       P.ParameterTransform operation scalar patternValue replacement -> do
         value <- lowerScalar scalar
         needNative NativePattern "Bounded byte parameter operation"
-        helper <- runtimeName "native"
+        frame <- gets materialFrame
         temporary <- fresh "parameter_transform"
         needProgram (RequiresFishFeature NulDelimitedCapture) "Parameter byte transport"
         pure $ do
           expression <- value
-          emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement (identifierText helper) (Primitive.ReplacePattern operation expression patternValue replacement))))
+          emit (captureList temporary (nulCaptureStatement (Primitive.primitiveStatement frame (Primitive.ReplacePattern operation expression patternValue replacement))))
           pure (scalarVar temporary)
       P.AlternateValue name nullSensitive alternative -> do
         target <- bindingName name
@@ -223,12 +224,12 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
         pure (emit [assign [SetLocal] temporary (ExprLiteral ""), ifStatements predicate [assign [] temporary current] (renderEmission (fmap (\expression -> [assign [] temporary expression]) fallback))] >> pure (scalarVar temporary))
       P.Positional index -> pure (pure (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral index)))))
       P.ArgumentCount -> pure (pure (ExprQuotedCommandSubst (builtin "count" [arg (ExprVariable (VarAll "argv"))] :| [])))
-      P.LastBackgroundPid -> do name <- runtimeName "last_pid"; pure (pure (scalarVar name))
-      P.LastStatus -> pure . scalarVar <$> runtimeName "status"
+      P.LastBackgroundPid -> do name <- runtimeSlot SlotLastPid; pure (pure (scalarVar name))
+      P.LastStatus -> pure . scalarVar <$> runtimeSlot SlotStatus
       P.Concat values | Just literals <- traverse (\case P.Literal value -> Just value; _ -> Nothing) values -> pure (pure (ExprLiteral (mconcat literals)))
       P.Concat values -> Region.runScalar (Region.concatScalars <$> traverse (Region.captureScalar (fresh "scalar_part") . lowerScalar) values)
       P.ProcessSubstitution direction region -> do
-        prefix <- gets materialPrefix
+        frame <- gets materialFrame
         needNative NativePipePaths "Inherited pipe pathname endpoints"
         needProgram (RequiresPlatformCapability PipeDescriptorPaths) "Owned process substitution pipe descriptors"
         stage <- materializeSessionStage callbacks region
@@ -237,7 +238,7 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
         pure $ do
           (Request.SomeStage body, cleanup) <- stage
           let request = Request.Substitution (case direction of P.ProcessInput -> Request.Input; P.ProcessOutput -> Request.Output) (Request.singleBody body)
-          emit ([emitSessionRequest emitter request, assign [SetLocal] temporary (Session.endpointPath prefix)] <> cleanup)
+          emit ([emitSessionRequest emitter request, assign [SetLocal] temporary (Session.endpointPath frame)] <> cleanup)
           pure (scalarVar temporary)
       P.Substitute region -> do
         invocation <- materializeChild callbacks Child.SubstitutionChild region
@@ -246,11 +247,11 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
           either
             (\message -> lift (Left (planDiagnostic "capture-materialization" message :| [])))
             pure
-            (Child.materializeCapture (identifierText prefix) (P.childRange region) invocation)
+            (Child.materializeCapture prefix (P.childRange region) invocation)
         traverse_ mergeRequirement (Child.captureRequirements result)
         needProgram (RequiresFishFeature NulDelimitedCapture) "Command substitution byte and status transport"
-        marker <- runtimeName "substitution_executed"
-        lastStatus <- runtimeName "substitution_status"
+        marker <- runtimeSlot SlotSubstitutionExecuted
+        lastStatus <- runtimeSlot SlotSubstitutionStatus
         status <- setSourceStatus (Child.captureStatus result)
         let finish = [status, assign [] marker (ExprLiteral "1"), assign [] lastStatus (Child.captureStatus result)]
             check =
@@ -263,18 +264,18 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
         target <- bindingName name
         temporary <- fresh "parameter"
         value <- lowerScalar alternative
-        prefix <- gets materialPrefix
+        frame <- gets materialFrame
         let exists = builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral (identifierText target <> "[1]"))]
             nonempty = builtin "test" [arg (ExprLiteral "-n"), arg (scalarVar target)]
             predicate = if nullSensitive then [Stmt (JobConj (MkFishJobConjunction Nothing (jobOf exists) [JCAnd (jobOf nonempty)]))] else [exists]
-            otherwiseBody = renderEmission (fmap (\expression -> [assign [] temporary expression] <> (if assignValue then Binding.writeBinding (Binding.bindingRuntime prefix (identifierText target)) storage (scalarVar temporary) else [])) value)
+            otherwiseBody = renderEmission (fmap (\expression -> [assign [] temporary expression] <> (if assignValue then Binding.writeBinding (Binding.bindingRuntime (framePrefix frame) (identifierText target)) storage (scalarVar temporary) else [])) value)
         pure (emit [assign [SetLocal] temporary (ExprLiteral ""), ifStatements predicate [assign [] temporary (scalarVar target)] otherwiseBody] >> pure (scalarVar temporary))
       P.ArithmeticValue site expression bindings -> do
         result <- arithmeticMaterialization expression bindings
         traps <- gets materialTraps
-        prefix <- gets materialPrefix
+        frame <- gets materialFrame
         origin <- diagnosticOriginExpression
-        let terminate = if traps then Traps.exitWithStatusAt prefix origin (ExprLiteral "1") else builtin "exit" [arg (ExprLiteral "1")]
+        let terminate = if traps then Traps.exitWithStatusAt frame origin (ExprLiteral "1") else builtin "exit" [arg (ExprLiteral "1")]
         pure $ do
           emit (Arithmetic.arithmeticStatements result <> [ifStatements [testEquals (Arithmetic.arithmeticError result) ""] [] (arithmeticDiagnostic False site result <> [terminate])])
           pure (Arithmetic.arithmeticValue result)
@@ -289,15 +290,15 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
             result <- lowerScalar scalar
             name <- fresh "declaration_value"
             pure (result >>= \expression -> emit [assign [SetLocal] name expression], declaration, Just (scalarVar name))
-      prefix <- gets materialPrefix
+      frame <- gets materialFrame
       installed <- forM frozen $ \(_, declaration, value) -> case declaration of
         P.DeclareLocal freshBinding name _ -> do
           target <- bindingName name
           temporary <- fresh "binding"
-          pure (Binding.declareLocal (identifierText temporary) (Binding.bindingRuntime prefix (identifierText target)) freshBinding value)
+          pure (Binding.declareLocal (identifierText temporary) (Binding.bindingRuntime (framePrefix frame) (identifierText target)) freshBinding value)
         P.DeclareExport storage name _ -> do
           target <- bindingName name
-          pure (Binding.declareExport (Binding.bindingRuntime prefix (identifierText target)) storage value)
+          pure (Binding.declareExport (Binding.bindingRuntime (framePrefix frame) (identifierText target)) storage value)
       status <- setSourceStatus (ExprLiteral "0")
       pure $ renderEmission $ do
         traverse_ (\(emission, _, _) -> emission) frozen
@@ -316,9 +317,9 @@ wordMaterializer callbacks = WordMaterializer lowerWords lowerScalar lowerArrayW
     lowerPatterns input (patternValue : remaining) = do
       parts <- lowerPatternParts patternValue
       when (Pattern.sourceRequiresRuntime patternValue) (needNative NativePattern "Lazy quote-aware case pattern")
-      native <- runtimeName "native"
+      frame <- gets materialFrame
       tailValue <- lowerPatterns input remaining
-      pure $ renderEmission $ fmap (\values -> [ifStatements [Pattern.matchPattern (identifierText native) (scalarVar input) values] [builtin "true" []] tailValue]) parts
+      pure $ renderEmission $ fmap (\values -> [ifStatements [Pattern.matchPattern frame (scalarVar input) values] [builtin "true" []] tailValue]) parts
 
 -- Source entry and exported functions own their entire temporary lifetime.
 -- The first block-local capture preserves incoming status without overwriting a

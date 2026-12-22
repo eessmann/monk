@@ -23,26 +23,27 @@ import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Directory qualified as Directory
+import Language.Fish.Translator.Frame
 import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
 import Language.Fish.Translator.Statement
 import Monk.Translation.Types
 import Prelude hiding (first)
 
-sourceableEntry :: TranslateConfig -> S.Set NativeOperation -> Text -> Text -> FishExpr TStr -> Text -> [Text] -> [FishStatement] -> [FishStatement] -> [FishStatement]
-sourceableEntry cfg nativeOperations prefix identityTag incomingValue wrapper moduleFunctions helpers body =
-  [assign [SetLocal] (compilerIdentifier incoming) incomingValue]
-    <> privateGuardsWithCaptured guardFailure captured prefix incoming markerGuards
+-- | The wrapper is the entry helper for a sourced artifact, or a fresh
+-- function-entry name for a sourceable function body.
+sourceableEntry :: TranslateConfig -> S.Set NativeOperation -> Frame -> Text -> FishExpr TStr -> Text -> [Text] -> [FishStatement] -> [FishStatement] -> [FishStatement]
+sourceableEntry cfg nativeOperations frame identityTag incomingValue wrapper moduleFunctions helpers body =
+  [assign [SetLocal] (slot frame SlotIncoming) incomingValue]
+    <> privateGuardsWithCaptured guardFailure captured frame (slotName frame SlotIncoming) markerGuards
   where
     markerGuards = foldr (\name next -> guardWhen (builtin "set" [arg (ExprLiteral "--query"), arg (ExprLiteral name)]) ("reserved launcher metadata " <> name) next) (callerGuards (callerContract cfg) execution) ["MONK_LAUNCH_ORIGINAL", "MONK_LAUNCH_WRAPPER"]
-    captured = [NativeRuntime.runtimePathName prefix | wrapper /= prefix <> "entry" && not (S.null nativeOperations)]
-    incoming = prefix <> "incoming"
-    result = prefix <> "result"
-    finish = prefix <> "finish"
+    captured = [slotName frame SlotNativePath | wrapper /= helperName frame EntryHelper && not (S.null nativeOperations)]
+    finish = helperName frame FinishHelper
     execution =
       [ Stmt (Function (MkFishFunction wrapper [FuncUnknownFlag "--no-scope-shadowing"] [] (bodyNE bodyExecution))),
         Stmt (Command (compilerCommandName wrapper) [arg (ExprVariable (VarAll "argv"))]),
-        assign [SetLocal] (compilerIdentifier result) (scalarVar "status"),
+        assign [SetLocal] (slot frame SlotResult) (scalarVar "status"),
         builtin "functions" (map (arg . ExprLiteral) ("--erase" : wrapper : (helperNames helpers <> moduleFunctions))),
         Stmt
           ( Function
@@ -55,23 +56,23 @@ sourceableEntry cfg nativeOperations prefix identityTag incomingValue wrapper mo
                   )
               )
           ),
-        Stmt (Command (compilerCommandName finish) [arg (scalarVar (compilerIdentifier result))])
+        Stmt (Command (helperCommand frame FinishHelper) [arg (slotValue frame SlotResult)])
       ]
     bodyExecution =
-      NativeRuntime.nativeRuntimeSetup cfg prefix nativeOperations
-        <> [ assign [SetLocal] (compilerIdentifier (prefix <> "active")) (ExprLiteral identityTag),
-             assign [SetLocal] (compilerIdentifier (prefix <> "status")) (scalarVar (compilerIdentifier incoming)),
-             assign [SetLocal] (compilerIdentifier (prefix <> "errexit")) (ExprLiteral "0"),
-             assign [SetLocal] (compilerIdentifier (prefix <> "pipefail")) (ExprLiteral "0"),
-             assign [SetLocal] (compilerIdentifier (prefix <> "suppress")) (ExprLiteral "0"),
-             assign [SetLocal] (compilerIdentifier (prefix <> "ifs")) (ExprLiteral " \t\n"),
-             assign [SetLocal] (compilerIdentifier (prefix <> "substitution_executed")) (ExprLiteral "0"),
-             assign [SetLocal] (compilerIdentifier (prefix <> "substitution_status")) (ExprLiteral "0")
+      NativeRuntime.nativeRuntimeSetup cfg frame nativeOperations
+        <> [ assign [SetLocal] (slot frame SlotActive) (ExprLiteral identityTag),
+             assign [SetLocal] (slot frame SlotStatus) (slotValue frame SlotIncoming),
+             assign [SetLocal] (slot frame SlotErrexit) (ExprLiteral "0"),
+             assign [SetLocal] (slot frame SlotPipefail) (ExprLiteral "0"),
+             assign [SetLocal] (slot frame SlotSuppress) (ExprLiteral "0"),
+             assign [SetLocal] (slot frame SlotIfs) (ExprLiteral " \t\n"),
+             assign [SetLocal] (slot frame SlotSubstitutionExecuted) (ExprLiteral "0"),
+             assign [SetLocal] (slot frame SlotSubstitutionStatus) (ExprLiteral "0")
            ]
         <> helpers
-        <> (if S.member NativeDirectory nativeOperations then Directory.directorySetup cfg prefix else [])
+        <> (if S.member NativeDirectory nativeOperations then Directory.directorySetup cfg frame else [])
         <> body
-        <> [Stmt (ReturnScalar (if null body then ExprLiteral "0" else scalarVar (compilerIdentifier (prefix <> "status"))))]
+        <> [Stmt (ReturnScalar (if null body then ExprLiteral "0" else slotValue frame SlotStatus))]
 
 helperNames :: [FishStatement] -> [Text]
 helperNames statements = [funcName function | Stmt (Function function) <- statements]
@@ -95,12 +96,12 @@ guardWhen predicate message next = [ifStatements [predicate] (guardFailure messa
 guardUnless :: FishStatement -> Text -> [FishStatement] -> [FishStatement]
 guardUnless predicate message next = [ifStatements [predicate] next (guardFailure message)]
 
-privateGuardsWithCaptured :: (Text -> [FishStatement]) -> [Text] -> Text -> Text -> [FishStatement] -> [FishStatement]
-privateGuardsWithCaptured failure captured prefix incoming next =
-  foldr (\(predicate, message) continuation -> [ifStatements [predicate] (failure message) continuation]) next (privateGuardChecks captured prefix incoming)
+privateGuardsWithCaptured :: (Text -> [FishStatement]) -> [Text] -> Frame -> Text -> [FishStatement] -> [FishStatement]
+privateGuardsWithCaptured failure captured frame incoming next =
+  foldr (\(predicate, message) continuation -> [ifStatements [predicate] (failure message) continuation]) next (privateGuardChecks captured frame incoming)
 
-privateGuardChecks :: [Text] -> Text -> Text -> [(FishStatement, Text)]
-privateGuardChecks captured prefix incoming =
+privateGuardChecks :: [Text] -> Frame -> Text -> [(FishStatement, Text)]
+privateGuardChecks captured frame incoming =
   [ (namesMatch (builtin "functions" [arg (ExprLiteral "--all"), arg (ExprLiteral "--names")]) [], "private function namespace is occupied"),
     ( namesMatch
         (builtin "set" [arg (ExprLiteral "--names")])
@@ -117,15 +118,15 @@ privateGuardChecks captured prefix incoming =
                 False
                 []
                 producer
-                (middle <> [PipeTo [] (builtin "string" [arg (ExprLiteral "match"), arg (ExprLiteral "--quiet"), arg (ExprLiteral "--"), arg (ExprLiteral (prefix <> "*"))])])
+                (middle <> [PipeTo [] (builtin "string" [arg (ExprLiteral "match"), arg (ExprLiteral "--quiet"), arg (ExprLiteral "--"), arg (ExprLiteral (framePrefix frame <> "*"))])])
             )
         )
 
 -- Standalone execution admits only represented environment scalars for
 -- relevant source bindings. Unrelated interactive state is immaterial.
-standaloneGuards :: Text -> S.Set Text -> [FishStatement] -> [FishStatement]
-standaloneGuards prefix bindings next =
-  [ifStatements [predicate] (standaloneFailure message) [] | (predicate, message) <- privateGuardChecks [] prefix ""]
+standaloneGuards :: Frame -> S.Set Text -> [FishStatement] -> [FishStatement]
+standaloneGuards frame bindings next =
+  [ifStatements [predicate] (standaloneFailure message) [] | (predicate, message) <- privateGuardChecks [] frame ""]
     <> standaloneBindingGuards bindings
     <> next
 

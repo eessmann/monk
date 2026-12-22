@@ -15,24 +15,28 @@ import Data.Set qualified as S
 import Data.Text qualified as T
 import Language.Fish.DSL (renderScript)
 import Language.Fish.DSL.Internal
+import Language.Fish.Translator.Frame (Frame, NativeCall (..), framePrefix, recogniseNativeCall)
+import Monk.Runtime.Abi2 (CliOpcode (CliExecSite))
 import Monk.Translation.Types (TranslationStatistics (..))
 
--- | The prefix and provider name are allocated by materialization, disjoint
--- from user function names. Counts include sites in function bodies once per
--- definition, whether reached or not. They never represent execution counts.
-materializationStatistics :: Text -> Text -> Script -> TranslationStatistics
-materializationStatistics prefix provider script@(MkScript statements) =
-  let Sites definitions calls native bindings nodes captures external = collectSites provider statements
+-- | The frame is allocated by materialization, disjoint from user function
+-- names, and recognises its own native calls. Counts include sites in function
+-- bodies once per definition, whether reached or not. They never represent
+-- execution counts.
+materializationStatistics :: Frame -> Script -> TranslationStatistics
+materializationStatistics frame script@(MkScript statements) =
+  let Sites definitions calls native bindings nodes captures external = collectSites (Just frame) statements
+      prefix = framePrefix frame
       owned name = not (T.null prefix) && T.isPrefixOf prefix name
    in MkTranslationStatistics (length (filter owned definitions)) (length (filter owned calls)) native (BS.length (encodeUtf8 (renderScript script))) nodes (length (filter owned bindings)) captures external
 
 -- | Literal command identities in the structural tree, including substitutions
 -- and function bodies. Expression data is never interpreted as source.
 commandReferences :: [FishStatement] -> Set Text
-commandReferences statements = let Sites _ calls _ _ _ _ _ = collectSites "" statements in S.fromList calls
+commandReferences statements = let Sites _ calls _ _ _ _ _ = collectSites Nothing statements in S.fromList calls
 
-collectSites :: Text -> [FishStatement] -> Sites
-collectSites provider = foldMap statement
+collectSites :: Maybe Frame -> [FishStatement] -> Sites
+collectSites frame = foldMap statement
   where
     statement = \case
       Stmt cmd -> Sites [] [] 0 [] 1 0 0 <> command cmd
@@ -42,8 +46,8 @@ collectSites provider = foldMap statement
     command :: FishCommand grammar t -> Sites
     command = \case
       CommandSearch _ -> mempty
-      Command name arguments -> Sites [] [commandNameText name] (if commandNameText name == provider then 1 else 0) [] 0 0 0 <> foldMap argument arguments
-      CommandExpr headExpr arguments -> Sites [] [] (nativePathCall headExpr arguments) [] 0 0 0 <> foldMap argument arguments
+      value@(Command name arguments) -> Sites [] [commandNameText name] (if isJust (native value) then 1 else 0) [] 0 0 0 <> foldMap argument arguments
+      value@(CommandExpr _ arguments) -> Sites [] [] (nativeCallSite value) [] 0 0 0 <> foldMap argument arguments
       Set _ name value -> Sites [] [] 0 [identifierText name] 0 (statusCapture value) 0 <> expression value
       Function function -> Sites [funcName function] [] 0 [] 0 0 0 <> foldMap statement (funcBody function)
       For _ values body redirects -> expression values <> foldMap statement body <> foldMap redirection redirects
@@ -67,19 +71,19 @@ collectSites provider = foldMap statement
       Not value -> command value
       Background value -> command value
       Wait value -> foldMap expression value
-      Exec value arguments -> Sites [] [] (nativePathCall value arguments) [] 0 0 0 <> foldMap argument arguments
+      value@(Exec _ arguments) -> Sites [] [] (nativeCallSite value) [] 0 0 0 <> foldMap argument arguments
       Decorated DecCommand value -> Sites [] [] 0 [] 0 0 (externalDispatch value) <> command value
       Decorated _ value -> command value
-    runtimePath :: Executable -> Bool
-    runtimePath = foldExecutable (const False) (\name -> not (T.null provider) && identifierText name == provider <> "_path")
-    operationName :: [ExprOrRedirect] -> Maybe Text
-    operationName (ExprVal (ExprLiteral "--abi") : ExprVal (ExprLiteral _) : ExprVal (ExprLiteral operation) : _) = Just operation
-    operationName _ = Nothing
-    nativePathCall :: Executable -> [ExprOrRedirect] -> Int
-    nativePathCall headExpr arguments = if runtimePath headExpr && isJust (operationName arguments) then 1 else 0
+    native :: FishCommand grammar t -> Maybe NativeCall
+    native value = frame >>= \owner -> recogniseNativeCall owner value
+    -- A runtime path invocation is a native call only in the ABI call form.
+    nativeCallSite :: FishCommand grammar t -> Int
+    nativeCallSite value = if isJust (native value >>= nativeCallOpcode) then 1 else 0
+    -- Explicit command dispatch is external unless it reaches the runtime
+    -- path for anything other than a source-located external exec.
     externalDispatch :: FishCommand grammar t -> Int
-    externalDispatch (CommandExpr headExpr arguments)
-      | runtimePath headExpr = if operationName arguments == Just "exec-site" then 1 else 0
+    externalDispatch value@(CommandExpr _ _)
+      | Just call <- native value = if nativeCallOpcode call == Just CliExecSite then 1 else 0
     externalDispatch _ = 1
     statusCapture :: FishExpr t -> Int
     statusCapture (ExprListLiteral [ExprQuotedVariable (VarScalar "status")]) = 1

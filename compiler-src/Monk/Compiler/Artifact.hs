@@ -44,8 +44,8 @@ import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Boundary
 import Language.Fish.Translator.Context
 import Language.Fish.Translator.Directory qualified as Directory
+import Language.Fish.Translator.Frame
 import Language.Fish.Translator.HelperRegistry qualified as Helpers
-import Language.Fish.Translator.Identifier (compilerIdentifier)
 import Language.Fish.Translator.Materialize (lowerStatements)
 import Language.Fish.Translator.Native qualified as Native
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
@@ -66,8 +66,7 @@ data Payload = Payload
     payloadRequirements :: [RuntimeRequirement],
     payloadStatistics :: TranslationStatistics,
     payloadMemberStatistics :: Map FilePath TranslationStatistics,
-    payloadPrefix :: Text,
-    payloadRuntime :: Text
+    payloadFrame :: Frame
   }
   deriving stock (Show, Eq)
 
@@ -80,14 +79,14 @@ data Artifact owner target entry provider (phase :: Phase) where
 instance Show (Artifact owner target entry provider phase) where
   showsPrec precedence artifact = showsPrec precedence (configOf artifact, payloadOf artifact)
 
-draftArtifact :: P.OwnedPlan owner target entry provider Normalized -> Text -> Text -> Script -> Map FilePath Script -> [Diagnostic] -> [RuntimeRequirement] -> Artifact owner target entry provider Draft
+draftArtifact :: P.OwnedPlan owner target entry provider Normalized -> Frame -> Script -> Map FilePath Script -> [Diagnostic] -> [RuntimeRequirement] -> Artifact owner target entry provider Draft
 draftArtifact normalized = draftContext (P.normalizedContext normalized)
 
-draftContext :: Context owner target entry provider -> Text -> Text -> Script -> Map FilePath Script -> [Diagnostic] -> [RuntimeRequirement] -> Artifact owner target entry provider Draft
-draftContext context prefix runtime entry members diagnostics requirements =
-  DraftArtifact context (Payload entry members diagnostics requirements (statistics entry) (fmap statistics members) prefix runtime)
+draftContext :: Context owner target entry provider -> Frame -> Script -> Map FilePath Script -> [Diagnostic] -> [RuntimeRequirement] -> Artifact owner target entry provider Draft
+draftContext context frame entry members diagnostics requirements =
+  DraftArtifact context (Payload entry members diagnostics requirements (statistics entry) (fmap statistics members) frame)
   where
-    statistics = materializationStatistics prefix runtime
+    statistics = materializationStatistics frame
 
 -- | Capability checks cover the one requirement registry accumulated while
 -- constructing the entry, modules and embedded child bodies. Statistics force
@@ -112,7 +111,7 @@ loaderArtifact path (AdmittedArtifact context payload) = do
   unless (isAbsolute path && not (T.any (== '\0') (toText path))) (Left (diagnostic "bundle-loader-path" "A bundle loader needs an absolute NUL-free generation entry" :| []))
   let entry = MkScript [Stmt (Decorated DecBuiltin (Command "source" [ExprVal (ExprLiteral (toText path)), ExprVal (ExprVariable (VarAll "argv"))]))]
       members = M.insert path (payloadEntry payload) (payloadMembers payload)
-  pure (draftContext context (payloadPrefix payload) (payloadRuntime payload) entry members (payloadDiagnostics payload) (payloadRequirements payload))
+  pure (draftContext context (payloadFrame payload) entry members (payloadDiagnostics payload) (payloadRequirements payload))
 
 -- | A sealed projection is an owned payload key, never an independently
 -- supplied script/statistics pair. Constructors are private to this module.
@@ -199,23 +198,29 @@ materializeRootArtifact :: Bool -> P.OwnedPlan owner target entry provider Norma
 materializeRootArtifact separate normalized root statements
   | any (`S.member` reserved) ["MONK_LAUNCH_ORIGINAL", "MONK_LAUNCH_WRAPPER"] =
       Left (planDiagnostic "launch-binding" "Source bindings may not overlap private standalone launch metadata" :| [])
+  | otherwise =
+      -- The reserved prefix is parsed into the runtime frame exactly once.
+      either (\message -> Left (planDiagnostic "runtime-frame" message :| [])) (materializeFramedArtifact separate normalized root statements) (parseFrame (choosePrefix reserved 0))
+  where
+    reserved = P.normalizedReserved normalized
+
+materializeFramedArtifact :: Bool -> P.OwnedPlan owner target entry provider Normalized -> Control.Root scope -> [P.Statement scope] -> Frame -> Either (NonEmpty Diagnostic) (Artifact owner target entry provider Draft)
+materializeFramedArtifact separate normalized root statements frame
   | entryMode cfg == Standalone,
     profileSupportsFishFeature (targetProfile cfg) Fish46,
-    let prefix = choosePrefix reserved 0,
-    Just (body, commands, writesOutput) <- Native.nativeStatements root prefix statements =
+    Just (body, commands, writesOutput) <- Native.nativeStatements root frame statements =
       let effects = foldMap Effects.statementEffects statements
           bindings = S.delete "#" (Effects.effectReads effects <> Effects.effectWrites effects)
           operations = S.fromList ([NativeExec | not (S.null commands)] <> [NativeWrite | writesOutput])
-          script = MkScript (if S.null operations then standaloneBindingGuards bindings <> body else standaloneGuards prefix bindings (NativeRuntime.nativeRuntimeSetup cfg prefix operations <> [NativeRuntime.nativeWriterDefinition prefix | writesOutput] <> body))
+          script = MkScript (if S.null operations then standaloneBindingGuards bindings <> body else standaloneGuards frame bindings (NativeRuntime.nativeRuntimeSetup cfg frame operations <> [NativeRuntime.nativeWriterDefinition frame | writesOutput] <> body))
           requirement program reason = MkRuntimeRequirement program (MkRequirementUse reason Nothing :| [])
           requirements = nativeRuntimeRequirement NativeLaunch "Preserve streams before Fish startup" : requirement (RequiresFishFeature Fish46) "Structural Fish execution profile" : [requirement (RequiresCommand name) "Explicit external command dispatch" | name <- S.toAscList commands] <> [nativeRuntimeRequirement NativeExec "Source-located external exec failures" | not (S.null commands)] <> [nativeRuntimeRequirement NativeWrite "Bash output errno and signal semantics" | writesOutput]
-       in pure (draftArtifact normalized prefix (NativeRuntime.runtimeHelperName prefix) script mempty [] requirements)
+       in pure (draftArtifact normalized frame script mempty [] requirements)
   | otherwise = do
-      let prefix = choosePrefix reserved 0
-          identityTag = show (cfg, statements)
+      let identityTag = show (cfg, statements)
           effects = foldMap Effects.statementEffects statements
           bindings = S.delete "#" (Effects.effectReads effects <> Effects.effectWrites effects <> M.keysSet (callerVariables (callerContract cfg)))
-          initial = MkMaterialization root prefix 0 mempty Helpers.empty cfg identityTag False False Nothing [] bindings (separate && not (Effects.effectSession effects)) mempty [] (Effects.effectMayEnableErrexit effects) (Effects.effectSession effects) 0 0 (Effects.effectTraps effects) False False
+          initial = MkMaterialization root frame 0 mempty Helpers.empty cfg identityTag False False Nothing [] bindings (separate && not (Effects.effectSession effects)) mempty [] (Effects.effectMayEnableErrexit effects) (Effects.effectSession effects) 0 0 (Effects.effectTraps effects) False False
       when (not (S.null (Effects.effectArrays effects)) && entryMode cfg == Sourceable) (Left (planDiagnostic "array-entry" "Owned arrays currently require standalone execution; caller contracts describe scalar bindings" :| []))
       when (Effects.effectTraps effects && Effects.effectDirectory effects) (Left (planDiagnostic "directory-trap-signal" "Directory operations combined with EXIT/ERR traps require shared stdio error-state ownership across signal callbacks" :| []))
       when (Effects.effectSession effects && entryMode cfg == Sourceable) (Left (planDiagnostic "session-entry" "Session effects require standalone execution" :| []))
@@ -229,9 +234,9 @@ materializeRootArtifact separate normalized root statements
                 needNative NativeSession "Owned process and descriptor session"
                 needNative NativeDescriptorState "Observe user streams before session control transport"
                 needProgram (RequiresCommand "fish") "Private generated Fish evaluator"
-                registerHelpers [Session.requestDefinition prefix]
+                registerHelpers [Session.requestDefinition frame]
               when (Effects.effectTraps effects) $
-                registerHelpers (Traps.definitions prefix)
+                registerHelpers (Traps.definitions frame)
               when (stableDirectoryEnabled cfg && not (S.null (bindings `S.intersection` S.fromList ["PWD", "OLDPWD", "dirstack"]))) $
                 needNative NativeDirectory "Directory binding boundary obligations"
               when (entryMode cfg == Sourceable) $ do
@@ -240,33 +245,36 @@ materializeRootArtifact separate normalized root statements
               lowerStatements False statements
           )
           initial
-      let ownedName = (compilerIdentifier prefix <>)
-          statusName = ownedName "status"
-          initialization =
-            [assign [SetGlobal] statusName (ExprLiteral "0")]
-              <> [assign [SetGlobal] (ownedName "source_origin") (ExprLiteral (fromMaybe "<input>" (listToMaybe [srcFile (rangeStart range) | P.Statement (Just range) _ <- statements]))) | Effects.effectTraps effects]
-              <> [assign [SetGlobal] (ownedName role) (ExprLiteral "0") | Effects.effectMayEnableErrexit effects, role <- ["errexit", "suppress"]]
-              <> [assign [SetGlobal] (ownedName "last_pid") (ExprLiteral "") | Effects.effectSession effects]
-              <> [assign [SetGlobal] (ownedName "pipefail") (ExprLiteral "0") | Effects.effectPipefail effects]
-              <> [assign [SetGlobal] (ownedName "ifs") (ExprLiteral " \t\n") | S.member "IFS" bindings]
-              <> [assign [SetGlobal] (ownedName role) (ExprLiteral "0") | Effects.effectSubstitution effects, role <- ["substitution_executed", "substitution_status"]]
+      let status = slotValue frame SlotStatus
+          sourceOrigin = fromMaybe "<input>" (listToMaybe [srcFile (rangeStart range) | P.Statement (Just range) _ <- statements])
+          demand =
+            MkSlotDemand
+              { demandTraps = Effects.effectTraps effects,
+                demandErrexit = Effects.effectMayEnableErrexit effects,
+                demandSession = Effects.effectSession effects,
+                demandPipefail = Effects.effectPipefail effects,
+                demandIfs = S.member "IFS" bindings,
+                demandSubstitution = Effects.effectSubstitution effects
+              }
+          initialValue = \case InitialLiteral value -> value; InitialSourceOrigin -> sourceOrigin
+          initialization = [assign [SetGlobal] (slot frame role) (ExprLiteral (initialValue start)) | (role, start) <- initialisedSlots demand]
           moduleDefinitions = M.elems (materialModules final)
           moduleFunctions = helperNames moduleDefinitions
           modules = fmap (MkScript . (: [])) (materialModules final)
-          moduleRoot = ownedName "module_root"
+          moduleRoot = slot frame SlotModuleRoot
           loaders =
-            [assign [SetLocal] moduleRoot (NativeRuntime.entryDirectory prefix) | not (M.null modules)]
-              <> concatMap (loadModule (entryMode cfg == Sourceable) (identifierText moduleRoot)) (M.keys modules)
+            [assign [SetLocal] moduleRoot (NativeRuntime.entryDirectory frame) | not (M.null modules)]
+              <> concatMap (loadModule (entryMode cfg == Sourceable) moduleRoot) (M.keys modules)
           helpers = Helpers.definitions (materialHelpers final) <> loaders
           nativeOperations = foldMap (\case RequiresNativeRuntime _ _ operations -> operations; _ -> mempty) (M.keys (materialRequirements final))
-          runtimeSetup = NativeRuntime.nativeRuntimeSetup cfg prefix nativeOperations
-          programBody = initialization <> [statement | Effects.effectTraps effects, statement <- Traps.initialize prefix] <> helpers <> (if S.member NativeDirectory nativeOperations then Directory.directorySetup cfg prefix else []) <> body <> [if Effects.effectTraps effects then Traps.exitWithStatus prefix (scalarVar statusName) else builtin "exit" [arg (scalarVar statusName)]]
+          runtimeSetup = NativeRuntime.nativeRuntimeSetup cfg frame nativeOperations
+          programBody = initialization <> [statement | Effects.effectTraps effects, statement <- Traps.initialize frame] <> helpers <> (if S.member NativeDirectory nativeOperations then Directory.directorySetup cfg frame else []) <> body <> [if Effects.effectTraps effects then Traps.exitWithStatus frame status else builtin "exit" [arg status]]
           complete =
             if entryMode cfg == Sourceable
-              then [asCommand (sourceableEntry cfg nativeOperations prefix identityTag (scalarVar "status") (prefix <> "entry") moduleFunctions helpers body)]
-              else standaloneGuards prefix (bindings S.\\ Effects.effectArrays effects) (standaloneArrayGuards (Effects.effectArrays effects) <> [statement | Effects.effectSession effects, statement <- sessionEnvironmentGuards] <> runtimeSetup <> if Effects.effectSession effects then Session.launchSession prefix programBody else programBody)
+              then [asCommand (sourceableEntry cfg nativeOperations frame identityTag (scalarVar "status") (helperName frame EntryHelper) moduleFunctions helpers body)]
+              else standaloneGuards frame (bindings S.\\ Effects.effectArrays effects) (standaloneArrayGuards (Effects.effectArrays effects) <> [statement | Effects.effectSession effects, statement <- sessionEnvironmentGuards] <> runtimeSetup <> if Effects.effectSession effects then Session.launchSession frame programBody else programBody)
           requirements = [MkRuntimeRequirement program uses | (program, uses) <- M.toAscList (materialRequirements final)]
-      pure (draftArtifact normalized prefix (NativeRuntime.runtimeHelperName prefix) (MkScript complete) modules (materialDiagnostics final) requirements)
+      pure (draftArtifact normalized frame (MkScript complete) modules (materialDiagnostics final) requirements)
   where
     cfg = contextConfig (P.normalizedContext normalized)
     reserved = P.normalizedReserved normalized

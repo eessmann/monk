@@ -17,17 +17,19 @@ import Language.Bash.Plan qualified as P
 import Language.Bash.Plan.Control qualified as Control
 import Language.Bash.Plan.Effects qualified as Effects
 import Language.Fish.DSL.Internal
+import Language.Fish.Translator.Frame (Frame, NativeEntry (ThroughPath), Slot (SlotNativePath, SlotStatus), nativeCall, slot)
 import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
 import Language.Fish.Translator.NativeRuntime qualified as NativeRuntime
+import Monk.Runtime.Abi2 (CliOpcode (CliExecSite))
 import Prelude hiding (Word)
 
 -- Fish set preserves status; a Bash assignment-only command produces zero.
 -- Keeping that fact here avoids both a status slot and per-assignment commands.
-data Status = FishStatus | ZeroStatus | SourceStatus Text
+data Status = FishStatus | ZeroStatus | SourceStatus Identifier
 
 data NativeState = MkNativeState
   { nativeStatus :: Status,
-    nativePrefix :: Text,
+    nativeFrame :: Frame,
     nativeUsesExec :: Bool,
     nativeUsesWriter :: Bool,
     nativeRegionMode :: Bool
@@ -41,9 +43,9 @@ getStatus = gets nativeStatus
 putStatus :: Status -> Native ()
 putStatus value = modify' (\nativeState -> nativeState {nativeStatus = value})
 
-nativeStatements :: Control.Root scope -> Text -> [P.Statement scope] -> Maybe ([FishStatement], Set Text, Bool)
-nativeStatements root prefix statements = do
-  (body, final) <- runStateT (lowerStatements root statements) (MkNativeState ZeroStatus prefix (not (S.null (foldMap commands statements))) False False)
+nativeStatements :: Control.Root scope -> Frame -> [P.Statement scope] -> Maybe ([FishStatement], Set Text, Bool)
+nativeStatements root frame statements = do
+  (body, final) <- runStateT (lowerStatements root statements) (MkNativeState ZeroStatus frame (not (S.null (foldMap commands statements))) False False)
   pure (body <> settle (nativeStatus final), foldMap commands statements, nativeUsesWriter final)
   where
     commands :: P.Statement scope -> Set Text
@@ -62,9 +64,10 @@ nativeStatements root prefix statements = do
 -- | Specialize a maximal prefix of a mixed region in one linear pass. The
 -- general materializer owns binding writes, descriptor scopes and callbacks;
 -- this mode admits native scalar/control consumers only. Source status enters
--- explicitly and Fish status is captured once by the enclosing materializer.
-nativeRegionPrefix :: Control.Root scope -> Text -> Text -> [P.Statement scope] -> Maybe ([FishStatement], [P.Statement scope], Bool)
-nativeRegionPrefix root prefix incoming = go (MkNativeState (SourceStatus incoming) prefix False False True) []
+-- explicitly through the frame's status slot and Fish status is captured once
+-- by the enclosing materializer.
+nativeRegionPrefix :: Control.Root scope -> Frame -> [P.Statement scope] -> Maybe ([FishStatement], [P.Statement scope], Bool)
+nativeRegionPrefix root frame = go (MkNativeState (SourceStatus (slot frame SlotStatus)) frame False False True) []
   where
     go nativeState chunks [] = finishPrefix nativeState chunks []
     go nativeState chunks remaining@(nativeStatement : rest) =
@@ -127,27 +130,27 @@ lowerStatement root (P.Statement range node) = case node of
     literals <- lift (traverse literalWord values)
     (newline, output) <- lift (nativeEcho literals)
     putStatus FishStatus
-    prefix <- gets nativePrefix
+    frame <- gets nativeFrame
     modify' (\nativeState -> nativeState {nativeUsesWriter = True})
-    pure [NativeRuntime.nativeWriterInvocation prefix range "echo-bytes" [literal (T.intercalate " " output <> if newline then "\n" else "")]]
+    pure [NativeRuntime.nativeWriterInvocation frame range "echo-bytes" [literal (T.intercalate " " output <> if newline then "\n" else "")]]
   P.Invoke (P.Builtin "printf") values -> do
     arguments <- concat <$> traverse word values
-    prefix <- gets nativePrefix
+    frame <- gets nativeFrame
     modify' (\nativeState -> nativeState {nativeUsesWriter = True})
     putStatus FishStatus
-    pure [NativeRuntime.nativeWriterInvocation prefix range "printf" arguments]
+    pure [NativeRuntime.nativeWriterInvocation frame range "printf" arguments]
   P.Invoke target values -> do
     case target of P.Builtin _ -> pure (); _ -> wholeProgramOnly
     arguments <- concat <$> traverse word values
     incoming <- getStatus
     putStatus FishStatus
-    prefix <- gets nativePrefix
+    frame <- gets nativeFrame
     let preparation = case target of P.Function _ -> settle incoming; _ -> []
     pure
       ( preparation
           <> [ case target of
                  P.Builtin name -> builtin (if name == ":" then "true" else name) arguments
-                 P.External name -> externalSite prefix range name arguments
+                 P.External name -> externalSite frame range name arguments
                  P.Function name -> Stmt (Command (compilerCommandName name) arguments)
              ]
       )
@@ -173,9 +176,9 @@ lowerStatement root (P.Statement range node) = case node of
     putStatus FishStatus
     bodyValue <- P.withScopedBody body (\owned statements -> finish (lowerStatements owned statements))
     putStatus ZeroStatus
-    prefix <- gets nativePrefix
+    frame <- gets nativeFrame
     usesExec <- gets nativeUsesExec
-    pure [Stmt (Function (MkFishFunction name [FuncCaptureVariable (compilerIdentifier (NativeRuntime.runtimePathName prefix)) | usesExec] [] (nonempty bodyValue)))]
+    pure [Stmt (Function (MkFishFunction name [FuncCaptureVariable (slot frame SlotNativePath) | usesExec] [] (nonempty bodyValue)))]
   P.Return target value -> do
     let role = Control.consumeReturn root target
     role `seq` pure ()
@@ -194,8 +197,8 @@ stage :: P.ChildRegion -> Native FishStatement
 stage region = P.withScopedBody (P.childBody region) $ \_ statements -> case concatMap flatten statements of
   [P.Statement range (P.Invoke (P.External name) values)] -> do
     arguments <- concat <$> traverse word values
-    prefix <- gets nativePrefix
-    pure (externalSite prefix range name arguments)
+    frame <- gets nativeFrame
+    pure (externalSite frame range name arguments)
   _ -> lift Nothing
   where
     flatten :: P.Statement scope -> [P.Statement scope]
@@ -236,13 +239,13 @@ scalar = \case
   _ -> lift Nothing
 
 status :: Native (FishExpr TStr)
-status = gets ((\case FishStatus -> variable "status"; ZeroStatus -> ExprLiteral "0"; SourceStatus name -> variable name) . nativeStatus)
+status = gets ((\case FishStatus -> variable "status"; ZeroStatus -> ExprLiteral "0"; SourceStatus name -> ExprQuotedVariable (VarScalar name)) . nativeStatus)
 
-externalSite :: Text -> Maybe SourceRange -> Text -> [ExprOrRedirect] -> FishStatement
-externalSite prefix range name arguments =
+externalSite :: Frame -> Maybe SourceRange -> Text -> [ExprOrRedirect] -> FishStatement
+externalSite frame range name arguments =
   let origin = maybe "<input>" (srcFile . rangeStart) range
       line = maybe "1" (show . srcLine . rangeStart) range
-   in Stmt (Decorated DecCommand (CommandExpr (variableExecutable (compilerIdentifier (NativeRuntime.runtimePathName prefix))) (map literal ["--abi", "2", "exec-site", origin, line, name] <> arguments)))
+   in nativeCall frame ThroughPath CliExecSite (map literal [origin, line, name] <> arguments)
 
 variable :: Text -> FishExpr TStr
 variable = ExprQuotedVariable . VarScalar . compilerIdentifier

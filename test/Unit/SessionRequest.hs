@@ -7,6 +7,7 @@ import Data.List.NonEmpty qualified as NE
 import Language.Fish.DSL.Argument
 import Language.Fish.DSL.Internal
 import Language.Fish.Translator.Emission (emit, renderEmission)
+import Language.Fish.Translator.Frame (Frame, parseFrame)
 import Language.Fish.Translator.Session qualified as Session
 import Language.Fish.Translator.Session.Request qualified as Request
 import Test.Tasty (TestTree, testGroup)
@@ -35,7 +36,7 @@ unitSessionRequestTests =
             output = renderEmission $ do
               a <- Request.prepareStage "first_stage" firstStage
               b <- Request.prepareStage "second_stage" secondStage
-              pure [Session.request "test_" (Request.Run (Request.pipelineBody (ExprLiteral "0") (a :| [b])))]
+              pure [Session.request testFrame (Request.Run (Request.pipelineBody (ExprLiteral "0") (a :| [b])))]
         case output of
           [beforeFirst, Stmt (Decorated DecBuiltin (Command "set" _)), beforeSecond, Stmt (Decorated DecBuiltin (Command "set" _)), Stmt (Command "test_session_request" fields)] -> do
             beforeFirst H.@?= marker "first"
@@ -45,6 +46,9 @@ unitSessionRequestTests =
     ]
   where
     site = Request.Site (ExprLiteral "source name.sh") (ExprLiteral "12")
+
+testFrame :: Frame
+testFrame = either (error . ("invalid test frame: " <>)) id (parseFrame "test_")
 
 expressions :: Request.Request operation -> [ExprOrRedirect]
 expressions = map argumentExpression . NE.toList . Request.requestArguments

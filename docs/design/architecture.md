@@ -225,6 +225,12 @@ consumer. `Binding` owns scalar presence, logical export attributes and the
 inherited exported environment of unset locals. Ordinary assignments,
 declarations, arithmetic updates, external dispatch and child snapshots consume
 that ownership. These are runtime state values, not analysis receipts.
+`Frame` owns the runtime frame: the reserved prefix is parsed once into a
+frame, and every compiler-owned runtime name is a closed slot role whose
+identifier follows from it. The frame derives the global slots a plan's
+effects initialise and the slots a child snapshot carries, which cover every
+initialised slot. It also owns the one `--abi` native call form and the
+inverse recogniser that translation statistics use.
 `Child`, `Session`, `Traps`, `ArithmeticPlan` and `Pattern` implement bounded
 operations. Opcode-indexed session and primitive requests retain mandatory
 operands and structural child bodies. All helpers consume structured operands;

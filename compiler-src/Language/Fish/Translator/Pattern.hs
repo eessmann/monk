@@ -15,21 +15,22 @@ import Data.List.NonEmpty qualified as NE
 import Data.Text qualified as T
 import Language.Bash.Plan qualified as P
 import Language.Fish.DSL.Internal
+import Language.Fish.Translator.Frame (Frame)
 import Language.Fish.Translator.Primitive qualified as Primitive
 
-matchPattern :: Text -> FishExpr TStr -> [(Bool, FishExpr TStr)] -> FishStatement
-matchPattern helper subject parts
+matchPattern :: Frame -> FishExpr TStr -> [(Bool, FishExpr TStr)] -> FishStatement
+matchPattern frame subject parts
   | not (requiresRuntime parts) = Stmt (Decorated DecBuiltin (Command "test" [ExprVal subject, ExprVal (ExprLiteral "="), ExprVal (foldl' ExprStringConcat (ExprLiteral "") (map snd parts))]))
-  | otherwise = Primitive.primitiveStatement helper (Primitive.MatchPattern subject parts)
+  | otherwise = Primitive.primitiveStatement frame (Primitive.MatchPattern subject parts)
 
 requiresRuntime :: [(Bool, FishExpr TStr)] -> Bool
 requiresRuntime = any (\case (False, _) -> False; (True, ExprLiteral value) -> T.any (`elem` ['*', '?']) value; _ -> True)
 
-expandPathname :: Text -> [(Bool, FishExpr TStr)] -> FishExpr (TList TStr)
-expandPathname helper parts =
+expandPathname :: Frame -> [(Bool, FishExpr TStr)] -> FishExpr (TList TStr)
+expandPathname frame parts =
   ExprCommandSubst
     ( Stmt
-        (Primitive.primitiveCommand helper (Primitive.ExpandPathname parts) [PipeTo [] (Stmt (Decorated DecBuiltin (Command "string" [ExprVal (ExprLiteral "split0")])))])
+        (Primitive.primitiveCommand frame (Primitive.ExpandPathname parts) [PipeTo [] (Stmt (Decorated DecBuiltin (Command "string" [ExprVal (ExprLiteral "split0")])))])
         NE.:| []
     )
 

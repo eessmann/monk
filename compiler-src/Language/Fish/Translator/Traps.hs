@@ -15,93 +15,91 @@ where
 
 import Language.Bash.Plan qualified as P
 import Language.Fish.DSL.Internal
-import Language.Fish.Translator.Identifier (compilerCommandName, compilerIdentifier)
+import Language.Fish.Translator.Frame
+import Language.Fish.Translator.Identifier (compilerCommandName)
 import Language.Fish.Translator.Session qualified as Session
 import Language.Fish.Translator.Session.Request qualified as Request
 
-initialize :: Text -> [FishStatement]
-initialize prefix = [set [SetGlobal] (prefix <> name) (ExprLiteral value) | (name, value) <- [("trap_exit", ""), ("trap_err", ""), ("trap_exit_active", "0"), ("trap_err_active", "0"), ("trap_err_enabled", "1"), ("pending_signal", "0")]]
+initialize :: Frame -> [FishStatement]
+initialize frame = [set [SetGlobal] (slot frame role) (ExprLiteral value) | (role, value) <- [(SlotTrapExit, ""), (SlotTrapErr, ""), (SlotTrapExitActive, "0"), (SlotTrapErrActive, "0"), (SlotTrapErrEnabled, "1"), (SlotPendingSignal, "0")]]
 
-functionEntry :: Text -> [FishStatement]
-functionEntry prefix = [set [SetLocal] (prefix <> "trap_err_saved") (variable (prefix <> "trap_err")), set [SetLocal] (prefix <> "trap_err_enabled") (ExprLiteral "0")]
+functionEntry :: Frame -> [FishStatement]
+functionEntry frame = [set [SetLocal] (slot frame SlotTrapErrSaved) (slotValue frame SlotTrapErr), set [SetLocal] (slot frame SlotTrapErrEnabled) (ExprLiteral "0")]
 
-install :: Text -> P.TrapKind -> Maybe Text -> [FishStatement]
-install prefix kind handler = case (kind, handler) of
-  (P.ExitTrap, _) -> [set [SetGlobal] (prefix <> "trap_exit") (ExprLiteral (fromMaybe "" handler))]
-  (P.ErrTrap, Just name) -> [set [SetGlobal] (prefix <> "trap_err") (ExprLiteral name), set [] (prefix <> "trap_err_enabled") (ExprLiteral "1")]
+install :: Frame -> P.TrapKind -> Maybe Text -> [FishStatement]
+install frame kind handler = case (kind, handler) of
+  (P.ExitTrap, _) -> [set [SetGlobal] (slot frame SlotTrapExit) (ExprLiteral (fromMaybe "" handler))]
+  (P.ErrTrap, Just name) -> [set [SetGlobal] (slot frame SlotTrapErr) (ExprLiteral name), set [] (slot frame SlotTrapErrEnabled) (ExprLiteral "1")]
   (P.ErrTrap, Nothing) ->
     [ choose
-        (builtin "set" [literal "--query", literal (prefix <> "trap_err_saved")])
-        [set [SetGlobal] (prefix <> "trap_err") (variable (prefix <> "trap_err_saved"))]
-        [set [SetGlobal] (prefix <> "trap_err") (ExprLiteral "")],
-      set [] (prefix <> "trap_err_enabled") (ExprLiteral "0")
+        (builtin "set" [literal "--query", literal (slotName frame SlotTrapErrSaved)])
+        [set [SetGlobal] (slot frame SlotTrapErr) (slotValue frame SlotTrapErrSaved)]
+        [set [SetGlobal] (slot frame SlotTrapErr) (ExprLiteral "")],
+      set [] (slot frame SlotTrapErrEnabled) (ExprLiteral "0")
     ]
 
-exitWithStatus :: Text -> FishExpr TStr -> FishStatement
-exitWithStatus prefix = exitWithStatusAt prefix (variable (prefix <> "source_origin"))
+exitWithStatus :: Frame -> FishExpr TStr -> FishStatement
+exitWithStatus frame = exitWithStatusAt frame (slotValue frame SlotSourceOrigin)
 
-exitWithStatusAt :: Text -> FishExpr TStr -> FishExpr TStr -> FishStatement
-exitWithStatusAt prefix origin status = Stmt (Command (compilerCommandName (prefix <> "trap_exit_run")) [ExprVal status, ExprVal origin, ExprVal (ExprVariable (VarAll "argv"))])
+exitWithStatusAt :: Frame -> FishExpr TStr -> FishExpr TStr -> FishStatement
+exitWithStatusAt frame origin status = Stmt (Command (helperCommand frame TrapExitHelper) [ExprVal status, ExprVal origin, ExprVal (ExprVariable (VarAll "argv"))])
 
-errorHook :: Text -> [ExprOrRedirect] -> FishStatement
-errorHook prefix location = Stmt (Command (compilerCommandName (prefix <> "trap_err_run")) (location <> [ExprVal (ExprVariable (VarAll "argv"))]))
+errorHook :: Frame -> [ExprOrRedirect] -> FishStatement
+errorHook frame location = Stmt (Command (helperCommand frame TrapErrHelper) (location <> [ExprVal (ExprVariable (VarAll "argv"))]))
 
-definitions :: Text -> [FishStatement]
-definitions prefix = [function "trap_exit_run" exitBody, function "trap_err_run" errorBody]
+definitions :: Frame -> [FishStatement]
+definitions frame = [function TrapExitHelper exitBody, function TrapErrHelper errorBody]
   where
-    name role = prefix <> role
-    sourceStatus = name "status"
-    invoke role = Stmt (CommandExpr (variableExecutable (compilerIdentifier (name role))) [ExprVal (ExprVariable (VarAll "argv"))])
-    function role body = Stmt (Function (MkFishFunction (name role) [FuncUnknownFlag "--no-scope-shadowing"] [] (nonempty body)))
-    equal role expected = builtin "test" [ExprVal (variable (name role)), literal "=", literal expected]
-    present role = builtin "test" [literal "-n", ExprVal (variable (name role))]
+    value = slotValue frame
+    sourceStatus = slot frame SlotStatus
+    invoke role = Stmt (CommandExpr (variableExecutable (slot frame role)) [ExprVal (ExprVariable (VarAll "argv"))])
+    function helper body = Stmt (Function (MkFishFunction (helperName frame helper) [FuncUnknownFlag "--no-scope-shadowing"] [] (nonempty body)))
+    equal role expected = builtin "test" [ExprVal (value role), literal "=", literal expected]
+    present role = builtin "test" [literal "-n", ExprVal (value role)]
     exitBody =
-      [ set [SetLocal] (name "trap_exit_status") (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 1)))),
-        set [SetLocal] (name "callback_origin") (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 2)))),
-        set [SetLocal] (name "callback_line") (ExprLiteral "1"),
+      [ set [SetLocal] (slot frame SlotTrapExitStatus) (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 1)))),
+        set [SetLocal] (slot frame SlotCallbackOrigin) (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 2)))),
+        set [SetLocal] (slot frame SlotCallbackLine) (ExprLiteral "1"),
         Stmt (Decorated DecBuiltin (Set [] "argv" (ExprVariable (VarIndex "argv" (IndexRange (Just (ExprNumLiteral 3)) Nothing))))),
         choose
-          (equal "trap_exit_active" "0")
+          (equal SlotTrapExitActive "0")
           [ choose
-              (present "trap_exit")
-              [set [SetGlobal] (name "trap_exit_active") (ExprLiteral "1"), set [] sourceStatus (variable (name "trap_exit_status")), invoke "trap_exit"]
+              (present SlotTrapExit)
+              [set [SetGlobal] (slot frame SlotTrapExitActive) (ExprLiteral "1"), set [] sourceStatus (value SlotTrapExitStatus), invoke SlotTrapExit]
               []
           ]
           [],
-        choose (equal "pending_signal" "0") [] [Session.request prefix Request.FinishBrokenPipe],
-        builtin "exit" [ExprVal (variable (name "trap_exit_status"))]
+        choose (equal SlotPendingSignal "0") [] [Session.request frame Request.FinishBrokenPipe],
+        builtin "exit" [ExprVal (value SlotTrapExitStatus)]
       ]
     errorBody =
-      [ set [SetLocal] (name "trap_err_status") (variable sourceStatus),
-        set [SetLocal] (name "callback_origin") (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 1)))),
-        set [SetLocal] (name "callback_line") (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 2)))),
+      [ set [SetLocal] (slot frame SlotTrapErrStatus) (value SlotStatus),
+        set [SetLocal] (slot frame SlotCallbackOrigin) (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 1)))),
+        set [SetLocal] (slot frame SlotCallbackLine) (ExprQuotedVariable (VarIndex "argv" (IndexSingle (ExprNumLiteral 2)))),
         Stmt (Decorated DecBuiltin (Set [] "argv" (ExprVariable (VarIndex "argv" (IndexRange (Just (ExprNumLiteral 3)) Nothing))))),
         choose
-          (equal "trap_err_enabled" "1")
+          (equal SlotTrapErrEnabled "1")
           [ choose
-              (equal "trap_err_active" "0")
+              (equal SlotTrapErrActive "0")
               [ choose
-                  (present "trap_err")
-                  [set [SetLocal] (name "trap_err_active") (ExprLiteral "1"), invoke "trap_err", set [] sourceStatus (variable (name "trap_err_status"))]
+                  (present SlotTrapErr)
+                  [set [SetLocal] (slot frame SlotTrapErrActive) (ExprLiteral "1"), invoke SlotTrapErr, set [] sourceStatus (value SlotTrapErrStatus)]
                   []
               ]
               []
           ]
           [],
-        Stmt (ReturnScalar (variable (name "trap_err_status")))
+        Stmt (ReturnScalar (value SlotTrapErrStatus))
       ]
 
 literal :: Text -> ExprOrRedirect
 literal = ExprVal . ExprLiteral
 
-variable :: Text -> FishExpr TStr
-variable = ExprQuotedVariable . VarScalar . compilerIdentifier
-
 builtin :: Text -> [ExprOrRedirect] -> FishStatement
 builtin name = Stmt . Decorated DecBuiltin . Command (compilerCommandName name)
 
-set :: [SetFlag] -> Text -> FishExpr TStr -> FishStatement
-set flags name value = Stmt (Decorated DecBuiltin (Set flags (compilerIdentifier name) (ExprListLiteral [value])))
+set :: [SetFlag] -> Identifier -> FishExpr TStr -> FishStatement
+set flags name value = Stmt (Decorated DecBuiltin (Set flags name (ExprListLiteral [value])))
 
 nonempty :: [FishStatement] -> NonEmpty FishStatement
 nonempty = fromMaybe (builtin "true" [] :| []) . nonEmpty

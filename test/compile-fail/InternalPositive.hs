@@ -14,6 +14,7 @@ import Language.Bash.Plan.Normalize.Control (Control, breakStatement, rootWitnes
 import Language.Bash.Plan.Normalize.State (DenseUpdate, FlowFacts, lookupDense, writeDenseAt)
 import Language.Fish.DSL.Internal (CommandGrammar (..), ExprOrRedirect (..), FishCommand (..), FishExpr (..), FishStatement (..), FishType (..), Script, variableExecutable)
 import Language.Fish.Translator.Emission (renderEmission)
+import Language.Fish.Translator.Frame (Frame)
 import qualified Language.Fish.Translator.Primitive as Primitive
 import qualified Language.Fish.Translator.Region as Region
 import Monk.Compiler.Artifact (Artifact, ArtifactView, Phase (Admitted, Draft, Normalized), artifactEntry, materializeArtifact, viewScript)
@@ -51,8 +52,8 @@ ownedRegion = Identity.runIdentity $ do
   value <- Region.runScalar (pure (Region.literalScalar "true"))
   pure (renderEmission (fmap (\valueExpression -> [Stmt (Command "printf" [ExprVal valueExpression])]) value))
 
-boundedPrimitive :: FishStatement
-boundedPrimitive = Primitive.primitiveStatement "runtime" request
+boundedPrimitive :: Frame -> FishStatement
+boundedPrimitive frame = Primitive.primitiveStatement frame request
   where
     request :: Primitive.Primitive CliSplit
     request = Primitive.SplitFields (ExprLiteral " ") (ExprLiteral "value")
@@ -67,5 +68,5 @@ ownedEntry context = Control.withContextControl context $ \root _ -> P.sealSourc
 ownedFunction :: Control outer -> Statement outer
 ownedFunction control = Control.withFunctionControl "f" control $ \root _ -> Statement Nothing (P.DefineFunction "f" (P.scopedBody root []))
 
-integerPrimitive :: FishStatement
-integerPrimitive = Primitive.primitiveStatement "runtime" (Primitive.BinaryInteger Add (ExprLiteral "1") (ExprLiteral "2"))
+integerPrimitive :: Frame -> FishStatement
+integerPrimitive frame = Primitive.primitiveStatement frame (Primitive.BinaryInteger Add (ExprLiteral "1") (ExprLiteral "2"))
